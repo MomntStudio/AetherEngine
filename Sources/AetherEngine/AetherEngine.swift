@@ -1491,6 +1491,8 @@ public final class AetherEngine: ObservableObject {
     /// True between didEnterBackground and didBecomeActive; gates the pause-while-backgrounded teardown
     /// (iOS) and the PiP-closed-while-backgrounded teardown (tvOS). Never set on macOS.
     var isBackgrounded = false
+    /// A reload started because a loopback server lost its port is running (`restoreServerAfterSuspension`).
+    var serverRestoreReloadInFlight = false
     /// Audit CORE-2: didEnterBackground (or a background PiP close) ran while a load or seek was in flight.
     var backgroundActionOwed = false
     /// Audit LIF-101: the generation of the `load()` or `reloadWithAudioOverride` still running. A
@@ -7705,6 +7707,7 @@ public final class AetherEngine: ObservableObject {
         // a host could act on.
         let asked = departure ?? currentTime
         let departure: Double? = origin == .liveRejoin || !asked.isFinite ? nil : asked
+        if Self.seekChecksServer(isBackgrounded: isBackgrounded) { restoreServerAfterSuspension() }
         let eventOrigin = origin.eventOrigin
         // Guard: a host scrub racing stop() must not flip an idle/error engine to .seeking -> .playing.
         // .ended is terminal too: after end-of-media the host reloads to replay, it does not scrub a parked session.

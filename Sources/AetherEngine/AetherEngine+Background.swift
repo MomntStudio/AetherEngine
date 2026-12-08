@@ -655,12 +655,36 @@ extension AetherEngine {
         isBackgrounded && !wasPlaying && isPlaying
     }
 
+    /// A seek in the background (a skip on the lock screen, in PiP or from a receiver's remote while
+    /// paused) sends the receiver to a new segment, so it checks the port as a resume does.
+    nonisolated static func seekChecksServer(isBackgrounded: Bool) -> Bool { isBackgrounded }
+
+    /// Every loopback server a receiver may be fetching from has to listen: the native session's, and
+    /// the remote-HLS proxy's that serves sidecar subtitles. One reload rebuilds both, and a second
+    /// check while it runs must not start another.
+    nonisolated static func restoreReloads(sessionListens: Bool, proxyListens: Bool, reloadInFlight: Bool) -> Bool {
+        !reloadInFlight && !(sessionListens && proxyListens)
+    }
+
     @MainActor
     func restoreServerAfterSuspension() {
-        guard playbackBackend == .native, let session = nativeVideoSession, loadedURL != nil else { return }
-        guard !session.ensureServerListening() else { return }
-        EngineLog.emit("[AetherEngine] the session's server lost its port in the suspension; reloading",
+        guard playbackBackend == .native, loadedURL != nil else { return }
+        // Both are asked even when the first fails: each rebinds itself if it can.
+        let sessionListens = nativeVideoSession?.ensureServerListening() ?? true
+        let proxyListens = remoteHLSSubtitleProxy?.server.ensureListening() ?? true
+        guard Self.restoreReloads(sessionListens: sessionListens, proxyListens: proxyListens,
+                                  reloadInFlight: serverRestoreReloadInFlight) else { return }
+        EngineLog.emit("[AetherEngine] a loopback server lost its port in the suspension; reloading",
                        category: .engine)
-        Task { try? await reloadAtCurrentPosition() }
+        serverRestoreReloadInFlight = true
+        Task { @MainActor in
+            defer { self.serverRestoreReloadInFlight = false }
+            do {
+                try await self.reloadAtCurrentPosition()
+            } catch {
+                EngineLog.emit("[AetherEngine] reload after a lost loopback port failed: \(type(of: error))",
+                               category: .engine)
+            }
+        }
     }
 }
