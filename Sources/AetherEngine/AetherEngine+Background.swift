@@ -648,6 +648,13 @@ extension AetherEngine {
 
     /// AE#1217: bind the native session's port again if the suspension took it, or rebuild the session
     /// when the port is gone for good. A live listener costs one getsockname.
+    /// A resume in the background (an AirPlay receiver's remote or the lock screen waking a suspended
+    /// app) posts no `willEnterForeground`, so the port the receiver is about to ask is checked here too.
+    /// Only on the edge from paused: the check is one getsockname, but a rolling transport needs none.
+    nonisolated static func resumeChecksServer(isBackgrounded: Bool, wasPlaying: Bool, isPlaying: Bool) -> Bool {
+        isBackgrounded && !wasPlaying && isPlaying
+    }
+
     @MainActor
     func restoreServerAfterSuspension() {
         guard playbackBackend == .native, let session = nativeVideoSession, loadedURL != nil else { return }

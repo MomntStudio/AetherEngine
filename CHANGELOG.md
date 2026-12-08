@@ -10,7 +10,9 @@ the public-API contract.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Fixed
+
+- **A resume in the background binds the loopback server again (AE#1217 follow-up).** An AirPlay receiver's remote or the lock screen can wake a suspended app without a foreground transition, so the listener iOS reclaimed in the suspension was never bound again and the receiver asked a dead port (`-1004`). `play()`, and a resume AVPlayer reports while the app is in the background, now run the same check `willEnterForeground` does.
 
 ## [7.79.1] - 2026-12-07
 
