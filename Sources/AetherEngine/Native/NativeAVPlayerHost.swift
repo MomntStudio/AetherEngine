@@ -3169,7 +3169,8 @@ final class NativeAVPlayerHost {
                 variantHasVideoAttributes: variants.map { $0.videoAttributes != nil })
             let codecs = variants.compactMap { $0.videoAttributes }.flatMap { $0.codecTypes }
             guard RemoteHLSIngestFallback.shouldProbeCarriage(
-                advertisesVideo: advertises, advertisedVideoCodecs: codecs) else { return }
+                advertisesVideo: advertises, advertisedVideoCodecs: codecs,
+                originIsSerial: OriginRequestBudget.shared.requiresSerialRequests(url)) else { return }
             let evidence = await SourceNetworkDiagnostics.$context.withValue(diagnosticContext) {
                 await HLSCarriageProbe.classifyFromPlaylists(
                     playlistURL: url,

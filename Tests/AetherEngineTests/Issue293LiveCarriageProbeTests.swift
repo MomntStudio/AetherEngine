@@ -24,6 +24,21 @@ final class Issue293LiveCarriageProbeTests: XCTestCase {
         ))
     }
 
+    func testASingleConnectionOriginIsNeverProbed() {
+        // The probe's fetches go outside the request budget; on a 1-connection IPTV panel each can
+        // be refused or knock out the playing connection.
+        XCTAssertFalse(RemoteHLSIngestFallback.shouldProbeCarriage(
+            advertisesVideo: nil,
+            advertisedVideoCodecs: [],
+            originIsSerial: true
+        ))
+        XCTAssertTrue(RemoteHLSIngestFallback.shouldProbeCarriage(
+            advertisesVideo: nil,
+            advertisedVideoCodecs: [],
+            originIsSerial: false
+        ))
+    }
+
     func testHEVCMasterIsProbed() {
         XCTAssertTrue(RemoteHLSIngestFallback.shouldProbeCarriage(
             advertisesVideo: true,

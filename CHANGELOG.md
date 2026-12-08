@@ -12,6 +12,8 @@ the public-API contract.
 
 ### Fixed
 
+- **An origin limited to one request is never carriage-probed.** The live probe that checks whether an HLS channel really carries HEVC opened a second request beside the stream, which a one-connection IPTV account answers by refusing one of the two. A host that sets `maxConcurrentSourceRequests` to 1 now skips the probe; the stall watchdog still judges the stream.
+
 - **A background rebind covers the subtitle proxy and seeks, and reloads once.** The remote-HLS proxy that serves sidecar subtitles is a second loopback server, and the background resume checked only the session's own, so a film with sidecar subtitles on an AirPlay receiver still met a dead port. A seek in the background (a lock-screen skip while paused) now checks too, and a failed rebind starts one reload rather than one per check, logging a refused reload instead of dropping it.
 
 - **A resume in the background binds the loopback server again (AE#1217 follow-up).** An AirPlay receiver's remote or the lock screen can wake a suspended app without a foreground transition, so the listener iOS reclaimed in the suspension was never bound again and the receiver asked a dead port (`-1004`). `play()`, and a resume AVPlayer reports while the app is in the background, now run the same check `willEnterForeground` does.
