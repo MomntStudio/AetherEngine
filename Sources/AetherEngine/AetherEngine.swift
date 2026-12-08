@@ -7414,6 +7414,9 @@ public final class AetherEngine: ObservableObject {
     }
 
     public func play() {
+        if Self.resumeChecksServer(isBackgrounded: isBackgrounded, wasPlaying: state == .playing, isPlaying: true) {
+            restoreServerAfterSuspension()
+        }
         recordTransportDuringRebuild(playing: true)
         if deferPlayForInterruption() { return }
         if Self.playWaitsForLoad(state: state, loadInFlight: loadInFlight,

@@ -1868,6 +1868,11 @@ extension AetherEngine {
                     host?.play()
                     return
                 }
+                // A receiver's remote can resume AVPlayer directly, past `play()`.
+                if Self.resumeChecksServer(isBackgrounded: self.isBackgrounded,
+                                           wasPlaying: self.playIntentMirror.get(), isPlaying: status != .paused) {
+                    self.restoreServerAfterSuspension()
+                }
                 // #65 pause false-positive: mirror AVPlayer's play intent for the off-main producer wedge detector.
                 // != .paused covers both .playing and .waitingToPlay, so a deep rebuffer (wants to play, starved)
                 // still reads as play-intent and can legitimately trip the breaker; only a real pause suspends it.
