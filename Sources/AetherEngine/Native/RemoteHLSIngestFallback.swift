@@ -156,15 +156,16 @@ enum RemoteHLSIngestFallback {
     /// that is fMP4-only (or unstated), and a source with no master evidence at all (a direct media
     /// playlist, which the watchdog can never judge). Per-token IPTV origins cap concurrent
     /// connections, which is why this is a gate rather than an unconditional probe.
-    /// An origin down to one request at a time is never probed: the probe's playlist and segment
-    /// fetches go outside the request budget, and on an IPTV panel that counts each one as a stream
-    /// they can be refused or knock out the playing connection. The watchdog still judges the stream.
+    /// An origin down to one request at a time skips the probe where a master advertises video: its
+    /// fetches go outside the request budget, and the watchdog judges that stream after its grace. A
+    /// direct media playlist is still probed there, because the watchdog cannot judge one (it disarms
+    /// on no master evidence) and skipping it left HEVC-in-MPEG-TS channels playing sound and no picture.
     static func shouldProbeCarriage(
         advertisesVideo: Bool?, advertisedVideoCodecs: [FourCharCode], originIsSerial: Bool = false
     ) -> Bool {
-        if originIsSerial { return false }
         if advertisesVideo == false { return false }
         guard advertisesVideo == true else { return true }
+        if originIsSerial { return false }
         guard !advertisedVideoCodecs.isEmpty else { return true }
         return advertisesFragmentedMP4OnlyVideo(advertisedVideoCodecs)
     }

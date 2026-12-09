@@ -24,18 +24,28 @@ final class Issue293LiveCarriageProbeTests: XCTestCase {
         ))
     }
 
-    func testASingleConnectionOriginIsNeverProbed() {
-        // The probe's fetches go outside the request budget; on a 1-connection IPTV panel each can
-        // be refused or knock out the playing connection.
+    func testASingleConnectionOriginSkipsTheProbeWhereTheWatchdogJudges() {
+        // The probe's fetches go outside the request budget; a master advertising HEVC is judged by
+        // the watchdog after its grace instead.
         XCTAssertFalse(RemoteHLSIngestFallback.shouldProbeCarriage(
-            advertisesVideo: nil,
-            advertisedVideoCodecs: [],
+            advertisesVideo: true,
+            advertisedVideoCodecs: [Self.hvc1],
             originIsSerial: true
         ))
         XCTAssertTrue(RemoteHLSIngestFallback.shouldProbeCarriage(
+            advertisesVideo: true,
+            advertisedVideoCodecs: [Self.hvc1],
+            originIsSerial: false
+        ))
+    }
+
+    func testASingleConnectionDirectMediaPlaylistIsStillProbed() {
+        // No master evidence disarms the watchdog, so the probe is the only judge. Skipping it on a
+        // one-connection account left a 4K HEVC-in-MPEG-TS channel with sound and no picture.
+        XCTAssertTrue(RemoteHLSIngestFallback.shouldProbeCarriage(
             advertisesVideo: nil,
             advertisedVideoCodecs: [],
-            originIsSerial: false
+            originIsSerial: true
         ))
     }
 
