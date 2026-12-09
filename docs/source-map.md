@@ -9,13 +9,14 @@ Which file owns what, folder by folder. Paths are relative to `Sources/AetherEng
 | `AetherEngine.swift` | Engine core: stored state, load dispatch, transport, stop/seek, track selection. |
 | `AetherEngine+Probe.swift` | Static probes: `probe(url:)` / `probe(source:)`, shared HDR10+ / Atmos detail, `swDecodeProbe`, format, frame-rate and codec-label detection. |
 | `ProbeControl.swift` | Opt-in input / packet / deadline accounting for a whole probe, and caller cancellation. Native callbacks keep their control until synchronous work returns. |
+| `AetherEngine+DynamicRange.swift` | `dynamicRangeState` (AE#1227): the route format per route, the rebuild clamp, and the one funnel that composes them with the panel's answer. |
 | `AetherEngine+Loading.swift` | Per-backend loaders (remote HLS, native, software, audio, audio-native) and reload. |
 | `AetherEngine+OptionalComponents.swift` | `AetherEngine.OptionalComponent`: which trait-gated components (TrueHD object audio, DTS:X object audio, dual-layer DV, DV still reshaping, DV FEL curves) this build carries. |
 | `AetherEngine+Subtitles.swift` | Embedded and external subtitle pipeline (#88, #112). See note. |
 | `AetherEngine+ClosedCaptions.swift` | In-band CEA-608 closed captions and A53/SEI extraction: `ClosedCaptionTap` (read-only producer observer) plus cue mirroring (#77, #131). |
 | `AetherEngine+Live.swift` | Live window publishing, edge snap, resume clamp, scrub thumbnails. |
 | `AetherEngine+Diagnostics.swift` | Memory probe and live-telemetry bridge. |
-| `AetherEngine+DeferredAttachments.swift` | AE#1129: `AttachmentReadPlan` (read a Matroska source's attachments at open, after the first frame, or never) and the side read that fetches them after the first frame and publishes `fontAttachments` and a cover. |
+| `AetherEngine+DeferredAttachments.swift` | AE#1129: `AttachmentReadPlan` (read a Matroska source's attachments at open, after the first frame, or never) and the side read that fetches them after the first frame and publishes `fontAttachments` and a cover. AE#1226: `AttachmentReadState`, where that read stands. |
 | `AetherEngine+SubtitleDelivery.swift` | Emits the #357 subtitle-delivery line. See note. |
 | `AetherEngine+SubtitleResolution.swift` | Emits the #250 subtitle-resolution line. See note. |
 | `AetherEngine+AudioTap.swift` | Opt-in decoded PCM audio tap (#95): `installAudioTap()` returns the `AsyncStream` and picks native loopback, remote HLS or software mirror. |
