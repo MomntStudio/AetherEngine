@@ -85,6 +85,25 @@ struct LiveStartupAdmissionTests {
         #expect(try await job.outcome().get())
     }
 
+    @Test("The receiver must see the full holdback after segment zero slides out")
+    func receiverHoldback() async throws {
+        let (provider, cache) = provider(fast: false)
+        defer { provider.cancelWaiters(); cache.close() }
+        provider.livePlaylistOmitsFirstSegment = true
+        // Five 10 s cuts would cover 45 s, but only four are listed.
+        for index in 0..<5 { append(provider, index) }
+        let job = ProbeTestJob { provider.waitForFirstLiveSegment(timeout: Self.parkedJobTimeout) }
+        try await waitFor { provider.parkedWaiterCount == 1 || job.isFinished }
+        #expect(!(try await waitFor(upTo: .milliseconds(100)) { job.isFinished }))
+        append(provider, 5)
+        #expect(try await job.outcome().get())
+        let playlist = HLSLocalServer.buildMediaPlaylistText(provider: provider)
+        #expect(playlist.contains("#EXT-X-MEDIA-SEQUENCE:1\n"))
+        #expect(playlist.contains("HOLD-BACK=45.000"))
+        let durations = playlist.split(separator: "\n").filter { $0.hasPrefix("#EXTINF:") }
+        #expect(durations.count == 5)
+    }
+
     @Test("A grace override never bypasses standard joins")
     func standardJoin() async throws {
         let (provider, cache) = provider(grace: 0, fast: false)

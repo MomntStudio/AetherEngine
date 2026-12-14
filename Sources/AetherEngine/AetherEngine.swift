@@ -6787,17 +6787,27 @@ public final class AetherEngine: ObservableObject {
                 codecID: detectedCodecID,
                 fieldOrder: detectedFieldOrder,
                 spsIndicatesInterlaced: spsIndicatesInterlaced)
-        interlaceRouteReceiverAtLoad = declaredInterlaceRoutesSoftware ? airPlayVideoReceiver : nil
+        #if os(iOS)
+        let preparesInterlace = VideoRoutingPolicy.preparesLiveInterlaceForReceiver(
+            declaredInterlaceRoutesSoftware: declaredInterlaceRoutesSoftware, options: options,
+            wiredHDMI: options.startsOnExternalReceiver && Self.isWiredHDMIExternalDisplay())
+        #else
+        let preparesInterlace = false
+        #endif
+        // A prepared live item stays native for this load. A pending route must
+        // not immediately trigger a second load back onto the software layer.
+        interlaceRouteReceiverAtLoad = declaredInterlaceRoutesSoftware && !preparesInterlace ? airPlayVideoReceiver : nil
+        let interlaceReceiver = airPlayVideoReceiver || preparesInterlace
         // With the transcode route on, the receiver gets this source deinterlaced instead; the route is
         // decided below, after the frame sample, and falls back to this rule where it is not taken.
         if !options.transcodesVideoForAirPlayReceiver,
            VideoRoutingPolicy.declaredInterlaceYieldsToAirPlayReceiver(
             declaredInterlaceRoutesSoftware: declaredInterlaceRoutesSoftware,
-            airPlayVideoReceiver: airPlayVideoReceiver) {
+            airPlayVideoReceiver: interlaceReceiver) {
             useSoftwarePath = false
             requiresDeinterlaceWarmup = false
             EngineLog.emit(
-                "[AirPlay] AE#1070 interlaced H.264 with a video receiver on the wireless route: taking the "
+                "[AirPlay] AE#1070 interlaced H.264 for a video receiver: taking the "
                 + "native route so the receiver gets the picture, without this device's deinterlacer",
                 category: .engine)
         }
@@ -7088,11 +7098,11 @@ public final class AetherEngine: ObservableObject {
            sourceUpscalePlan == nil, sourceVideoProcessingPlan == nil,
            VideoRoutingPolicy.declaredInterlaceYieldsToAirPlayReceiver(
                declaredInterlaceRoutesSoftware: declaredInterlaceRoutesSoftware && !frameSampleRefutesInterlace,
-               airPlayVideoReceiver: airPlayVideoReceiver) {
+               airPlayVideoReceiver: interlaceReceiver) {
             useSoftwarePath = false
             requiresDeinterlaceWarmup = false
             EngineLog.emit(
-                "[AirPlay] AE#1070 interlaced H.264 with a video receiver on the wireless route: taking the "
+                "[AirPlay] AE#1070 interlaced H.264 for a video receiver: taking the "
                 + "native route so the receiver gets the picture, without this device's deinterlacer",
                 category: .engine)
         }
@@ -9365,6 +9375,20 @@ public final class AetherEngine: ObservableObject {
               AirPlayPlaylistDecision.routeChangeNeedsReload(
                 isRemoteHLSBypass: loadedOptions.nativeRemoteHLS,
                 bypassServesLoopbackOrigin: remoteHLSSubtitleProxy != nil) else { return }
+        #if os(iOS)
+        // A replacement flashes the car back to Now Playing. Keep the mounted item
+        // only if the same server and playlist are still reachable at its address.
+        if wantAirPlay, loadedOptions.startsOnExternalReceiver,
+           let session = nativeVideoSession,
+           let base = session.servingMasterPlaylist ? session.masterPlaylistURL : session.mediaPlaylistURL,
+           let asset = currentAVPlayer?.currentItem?.asset as? AVURLAsset,
+           session.ensureServerListening(),
+           AirPlayPlaylistDecision.canKeepReceiverItem(
+               mounted: asset.url, base: base, lanIP: HLSLocalServer.localActiveIPAddress(),
+               servedMaster: airPlayServedMasterToReceiver) {
+            return
+        }
+        #endif
         if swapsItemForAirPlayEdge() { return }
         EngineLog.emit("[AirPlay] external playback \(wantAirPlay ? "active (wireless) -> LAN reload" : "ended -> loopback reload")"
                        + (loadedOptions.nativeRemoteHLS ? " (remote-HLS bypass on its #316 subtitle origin)" : ""),
@@ -9602,14 +9626,22 @@ public final class AetherEngine: ObservableObject {
     /// master (only that playlist carries the renditions), which `routeVideoFormat` reads: a receiver handed
     /// `media.m3u8` after refusing an HDR master gets no SUPPLEMENTAL-CODECS brand while the session still
     /// serves it.
-    func airPlayAdjustedPlayback(url: URL, session: HLSVideoEngine) -> (url: URL, subtitleRenditionsServed: Bool) {
+    func airPlayAdjustedPlayback(url: URL, session: HLSVideoEngine,
+                                 startsOnReceiver: Bool = false) -> (url: URL, subtitleRenditionsServed: Bool) {
         airPlayServedMasterToReceiver = false
         #if os(iOS) || os(macOS)
-        guard airPlayActive else { return (url, session.servingMasterPlaylist) }
+        // CarPlay can take the picture after the first item is mounted. Prepare its URL
+        // without claiming the route or changing the next load's AirPlay state.
+        #if os(iOS)
+        let anticipatesReceiver = startsOnReceiver && !Self.isWiredHDMIExternalDisplay()
+        #else
+        let anticipatesReceiver = false
+        #endif
+        guard airPlayActive || anticipatesReceiver else { return (url, session.servingMasterPlaylist) }
         // A flag kept through a teardown (`externalPlaybackEdgeIsTeardown`) whose route has since left the
         // receiver: serve the loopback, as for any session without AirPlay. On macOS also a host built anew,
         // whose player no picker has routed.
-        guard wirelessAirPlayRouteHolds else {
+        guard anticipatesReceiver || wirelessAirPlayRouteHolds else {
             EngineLog.emit("[AirPlay] airPlayActive true -> false at load: the route left the receiver", category: .engine)
             airPlayActive = false
             applyAirPlayImpliedNativeRendering(wirelessActive: false)

@@ -1056,6 +1056,8 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     private var refreshCounter: Int = 0
     /// EXT-X-MEDIA-SEQUENCE first index; monotonically advancing, stays 0 for VOD.
     private var _liveFirstVisible: Int = 0
+    /// `LoadOptions.livePlaylistOmitsFirstSegment`. Set once, before the server serves anything.
+    var livePlaylistOmitsFirstSegment = false
     /// EXT-X-DISCONTINUITY-SEQUENCE: incremented for each discontinuous segment that slides out.
     private var _discontinuitySequence: Int = 0
     /// Rolling EXTINF of the most recent finalized live segments; feeds the observed-cadence
@@ -1491,7 +1493,10 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
             // segments exist, do not advance past 0 so AVPlayer's first
             // read sees all produced segments and can establish a live
             // edge without losing a not-yet-buffered position.
-            let newFirst = max(0, total - window, residentFloor ?? 0)
+            // Segment 0 is left out once a second exists, so the first window already reads as live
+            // (`LoadOptions.livePlaylistOmitsFirstSegment`).
+            let typeFloor = liveSequenceFloorLocked
+            let newFirst = max(typeFloor, total - window, residentFloor ?? 0)
             if newFirst > _liveFirstVisible {
                 // RFC 8216 §6.2.2: EXT-X-DISCONTINUITY-SEQUENCE must increment for each
                 // discontinuity-tagged segment that slides out; segments array is never pruned.
@@ -3337,18 +3342,23 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         if let policy { return policy.blockingReloadEnabled }
         return true
     }
-    /// Under stateLock: (count, summed EXTINF, max EXTINF) over the resident segments. At startup the
-    /// window has not slid yet, so this is the full first-served window (LiveEdgePolicy sizes the cushion).
+    /// Both the admission gate and the playlist builder read this under stateLock.
+    private var liveSequenceFloorLocked: Int {
+        livePlaylistOmitsFirstSegment && segments.count > 1 ? 1 : 0
+    }
+
+    /// Segment zero cannot pay any of the receiver's holdback once the playlist omits it.
     private func liveCushionSnapshot() -> (count: Int, summed: Double, maxDuration: Double) {
         stateLock.lock()
         defer { stateLock.unlock() }
+        let visible = segments.dropFirst(max(_liveFirstVisible, liveSequenceFloorLocked))
         var summed = 0.0
         var maxDuration = 0.0
-        for seg in segments {
+        for seg in visible {
             summed += seg.durationSeconds
             maxDuration = max(maxDuration, seg.durationSeconds)
         }
-        return (segments.count, summed, maxDuration)
+        return (visible.count, summed, maxDuration)
     }
 
     /// Only completed, independently decodable media participates. The optional duration threshold

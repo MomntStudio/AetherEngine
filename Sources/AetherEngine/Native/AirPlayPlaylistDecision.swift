@@ -39,6 +39,12 @@ import Foundation
 /// output switch the first attempt triggers was tried on device and changed nothing but the wait.
 enum AirPlayPlaylistDecision {
 
+    /// A receiver taking the picture needs a new item only if its address or playlist changed.
+    static func canKeepReceiverItem(mounted: URL, base: URL, lanIP: String?, servedMaster: Bool) -> Bool {
+        guard let lanIP else { return false }
+        return receiverURL(base: base, lanIP: lanIP, playlist: servedMaster ? .master : .media) == mounted
+    }
+
     /// Which of the loopback server's playlists is handed to a wireless AirPlay receiver.
     enum ReceiverPlaylist: Equatable {
         /// The playlist the session resolved locally, subtitle renditions included.

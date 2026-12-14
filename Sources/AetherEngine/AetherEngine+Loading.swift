@@ -1590,8 +1590,9 @@ extension AetherEngine {
         // #93 residual: hand the resume position to the session so the FIRST producer anchors at
         // the matching segment instead of producing seg0 into an immediate teardown.
         session.initialStartSeconds = startPosition
+        session.livePlaylistOmitsFirstSegment = loadedOptions.livePlaylistOmitsFirstSegment
+        session.keepsMediaPlaylistRoute = keepsMediaPlaylistRoute || loadedOptions.servesMediaPlaylistOnly
         if keepsMediaPlaylistRoute {
-            session.keepsMediaPlaylistRoute = true
             EngineLog.emit(
                 "[AetherEngine] #849 audio switch keeps the media playlist: the display refused this "
                 + "session's HDR master, and the switch does not change what it was asked",
@@ -1629,12 +1630,6 @@ extension AetherEngine {
                 catch { session.stop(reason: .loadFailed); throw error }
             }.value
         }
-        // AirPlay (#86): while external playback is active, serve the loopback over the device's LAN IP so
-        // the receiver reaches the engine-processed stream (DV/Atmos/subtitles preserved). An HDR/DV master
-        // is downgraded to the media playlist there (an SDR receiver rejects it, DrHurt); an SDR master is
-        // kept so its subtitle renditions survive the trip (#227). Reverts on the reload when AirPlay ends.
-        let served = airPlayAdjustedPlayback(url: playbackURL, session: session)
-        playbackURL = served.url
         // Superseded while starting: stop and unwind before touching shared state.
         if loadGeneration != generation {
             session.stop(reason: .sourceChanged)
@@ -1647,6 +1642,10 @@ extension AetherEngine {
             session.stop(reason: .loadFailed)
             throw Self.hostFacingLoadError(failure)
         }
+        // Only the current load may change the receiver's playlist state.
+        let served = airPlayAdjustedPlayback(
+            url: playbackURL, session: session, startsOnReceiver: loadedOptions.startsOnExternalReceiver)
+        playbackURL = served.url
         self.nativeVideoSession = session
         self.videoTranscode = session.videoTranscodeStatus
         outputRouteHandedOver = true

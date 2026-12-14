@@ -1031,6 +1031,43 @@ public struct LoadOptions: Sendable, Equatable {
     /// discontinuity. Ignored for VOD.
     public var liveJoinsAtPlaylistStart: Bool = false
 
+    /// Serve the loopback media playlist and never a master, whatever the routing would choose.
+    /// Default `false`.
+    ///
+    /// For a host that knows its receiver refuses the master. A CarPlay video screen fails a live
+    /// loopback master with `-11870` about a second after reading it; the master fallback recovers,
+    /// but only after that refusal and a second item, and the car picks its screen in the meantime.
+    /// Served media-direct, the first item is the one that plays. Costs what a media-direct route
+    /// always costs: no subtitle, audio-language or I-frame renditions (they live only in a master),
+    /// and no HDR/DV signalling.
+    public var servesMediaPlaylistOnly: Bool = false
+
+    /// Omit the first segment once a second exists, so a live window starts above sequence zero.
+    /// Default `false`.
+    ///
+    /// A sliding live playlist carries no `EXT-X-PLAYLIST-TYPE`, and until its first segment slides
+    /// out it reads exactly like an EVENT playlist that has not grown yet. An AirPlay video handoff
+    /// will not start on an asset whose type it cannot tell: mediaplaybackd logs "Type of playlist
+    /// cannot be determined between Live or Event", then "Asset type pending with deferred APV", and
+    /// waits, having already suspended the receiver's audio. Measured with a CarPlay video screen:
+    /// no picture and no sound until the window first slid, by which time the car had shown its Now
+    /// Playing screen. A sequence that does not start at 0 says segments were removed, which an EVENT
+    /// playlist never does. Sequence numbers stay the segment indices, so blocking reloads
+    /// (`_HLS_msn`) are unaffected.
+    public var livePlaylistOmitsFirstSegment: Bool = false
+
+    /// On iOS, serve the first loopback item for an expected wireless receiver on the device's LAN
+    /// address, with the receiver's playlist choice. Default `false`.
+    ///
+    /// For a host that knows a receiver is about to take the picture: a CarPlay video screen engages
+    /// external playback a moment after the item starts. Without this the engine answers that edge by
+    /// swapping the item onto the LAN address, and a CarPlay screen treats every new item as a new
+    /// video: it switches to the picture, then back to its own screen as the item is replaced (the
+    /// flashes), and after the last swap it stays on Now Playing. Started there, taking the picture is
+    /// no change at all. The device plays its own LAN address as readily as the loopback one. If the
+    /// receiver later lets go, the usual edge returns the session to the loopback.
+    public var startsOnExternalReceiver: Bool = false
+
     /// Whether `play()` may move a behind-live playhead by itself. Default `true`, which is the historical
     /// behaviour (AE#444).
     ///
