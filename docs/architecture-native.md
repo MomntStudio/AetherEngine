@@ -60,6 +60,11 @@ decoding. The receiver can then take the first item. This gives up local
 deinterlacing for that load. A forced software path or HDMI keeps its usual
 routing. Software-only live codecs still have no receiver transcode.
 
+Check the first playlist against the served sequence. For example, six
+10 second cuts with segment zero omitted leave five entries, enough for
+a 45 second holdback. Five such cuts leave only four entries. A slow
+source can still reach the first-serve deadline before the window fills.
+
 The server listens on all interfaces so an AirPlay receiver can reach it over the LAN. It is protected by:
 
 - a per-session path token,

@@ -96,11 +96,12 @@ struct LiveStartupAdmissionTests {
         try await waitFor { provider.parkedWaiterCount == 1 || job.isFinished }
         #expect(!(try await waitFor(upTo: .milliseconds(100)) { job.isFinished }))
         append(provider, 5)
-        #expect(try await waitFor(upTo: .seconds(2)) { job.isFinished })
-        guard job.isFinished else { return }
         #expect(try await job.outcome().get())
-        #expect(provider.sealedLiveTargetDurationSeconds == 15)
-        #expect(provider.notePlaylistBuild().firstVisible == 1)
+        let playlist = HLSLocalServer.buildMediaPlaylistText(provider: provider)
+        #expect(playlist.contains("#EXT-X-MEDIA-SEQUENCE:1\n"))
+        #expect(playlist.contains("HOLD-BACK=45.000"))
+        let durations = playlist.split(separator: "\n").filter { $0.hasPrefix("#EXTINF:") }
+        #expect(durations.count == 5)
     }
 
     @Test("A grace override never bypasses standard joins")
