@@ -1801,6 +1801,19 @@ On the loopback live path (a raw stream, or an HLS source the engine ingests its
 
 The measurements behind the rules below are in [measurements.md › Live join](measurements.md#live-join-sealing-over-the-upstream-segment).
 
+#### Starting live video on a CarPlay receiver
+
+These three `LoadOptions` switches default to `false`. For parked CarPlay video,
+use them with live ingest (`nativeRemoteHLS = false`) and the standard join profile.
+
+- `servesMediaPlaylistOnly` skips the master. This gives up master-only subtitle,
+  audio and I-frame renditions and HDR signalling.
+- `livePlaylistOmitsFirstSegment` skips segment zero as soon as another segment
+  exists. The receiver can then distinguish a sliding live window from an event.
+- `startsOnExternalReceiver` prepares the first loopback item for a wireless receiver
+  on iOS. Without a LAN address the engine keeps the local URL. The actual route
+  still controls external playback and disconnects.
+
 #### `liveJoinProfile` and `.fastZap`
 
 `LoadOptions.liveJoinProfile` is the lever, and `.fastZap` is its default. It shrinks `TARGETDURATION` to the source's keyframe interval, and the holdback shrinks with it. So the gain depends on the source's GOP, not on the flag: `TARGETDURATION` can never fall below `ceil(max EXTINF)`, so a long-GOP source keeps most of its wait under either profile.

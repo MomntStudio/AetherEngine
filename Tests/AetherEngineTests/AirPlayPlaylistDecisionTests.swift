@@ -4,6 +4,19 @@ import Testing
 
 struct AirPlayPlaylistDecisionTests {
 
+    @Test func receiverKeepsOnlyTheMatchingPlaylistOnTheCurrentAddress() throws {
+        let base = try #require(URL(string: "http://127.0.0.1:8888/session/master.m3u8"))
+        let mounted = try #require(URL(string: "http://192.0.2.1:8888/session/media.m3u8"))
+        func keeps(_ ip: String?, master: Bool = false) -> Bool {
+            AirPlayPlaylistDecision.canKeepReceiverItem(
+                mounted: mounted, base: base, lanIP: ip, servedMaster: master)
+        }
+        #expect(keeps("192.0.2.1"))
+        #expect(!keeps("192.0.2.1", master: true))
+        #expect(!keeps("192.0.2.2"))
+        #expect(!keeps(nil))
+    }
+
     @Test("#227: an SDR source keeps its master, so its subtitle renditions travel")
     func sdrKeepsMaster() {
         #expect(AirPlayPlaylistDecision.playlistForReceiver(

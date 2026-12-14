@@ -10,6 +10,10 @@ the public-API contract.
 
 ## [Unreleased]
 
+### Added
+
+- **CarPlay live video can start with one player item.** Hosts can serve a sliding media playlist on the receiver address from the first load. A master rejected with `-11870` gets one media playlist fallback.
+
 ### Fixed
 
 - **An origin limited to one request skips the carriage probe only where the watchdog can judge.** The live probe that checks whether an HLS channel really carries HEVC opens requests beside the stream. A host that sets `maxConcurrentSourceRequests` to 1 skips it for a master that advertises video, which the watchdog judges after its grace. A direct media playlist is still probed: the watchdog disarms without master evidence, and skipping the probe there left HEVC-in-MPEG-TS channels playing sound with no picture.

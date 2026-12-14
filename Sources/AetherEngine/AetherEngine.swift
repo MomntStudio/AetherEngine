@@ -9365,6 +9365,20 @@ public final class AetherEngine: ObservableObject {
               AirPlayPlaylistDecision.routeChangeNeedsReload(
                 isRemoteHLSBypass: loadedOptions.nativeRemoteHLS,
                 bypassServesLoopbackOrigin: remoteHLSSubtitleProxy != nil) else { return }
+        #if os(iOS)
+        // A replacement flashes the car back to Now Playing. Keep the mounted item
+        // only if the same server and playlist are still reachable at its address.
+        if wantAirPlay, loadedOptions.startsOnExternalReceiver,
+           let session = nativeVideoSession,
+           let base = session.servingMasterPlaylist ? session.masterPlaylistURL : session.mediaPlaylistURL,
+           let asset = currentAVPlayer?.currentItem?.asset as? AVURLAsset,
+           session.ensureServerListening(),
+           AirPlayPlaylistDecision.canKeepReceiverItem(
+               mounted: asset.url, base: base, lanIP: HLSLocalServer.localActiveIPAddress(),
+               servedMaster: airPlayServedMasterToReceiver) {
+            return
+        }
+        #endif
         if swapsItemForAirPlayEdge() { return }
         EngineLog.emit("[AirPlay] external playback \(wantAirPlay ? "active (wireless) -> LAN reload" : "ended -> loopback reload")"
                        + (loadedOptions.nativeRemoteHLS ? " (remote-HLS bypass on its #316 subtitle origin)" : ""),
@@ -9602,14 +9616,22 @@ public final class AetherEngine: ObservableObject {
     /// master (only that playlist carries the renditions), which `routeVideoFormat` reads: a receiver handed
     /// `media.m3u8` after refusing an HDR master gets no SUPPLEMENTAL-CODECS brand while the session still
     /// serves it.
-    func airPlayAdjustedPlayback(url: URL, session: HLSVideoEngine) -> (url: URL, subtitleRenditionsServed: Bool) {
+    func airPlayAdjustedPlayback(url: URL, session: HLSVideoEngine,
+                                 startsOnReceiver: Bool = false) -> (url: URL, subtitleRenditionsServed: Bool) {
         airPlayServedMasterToReceiver = false
         #if os(iOS) || os(macOS)
-        guard airPlayActive else { return (url, session.servingMasterPlaylist) }
+        // CarPlay can take the picture after the first item is mounted. Prepare its URL
+        // without claiming the route or changing the next load's AirPlay state.
+        #if os(iOS)
+        let anticipatesReceiver = startsOnReceiver && !Self.isWiredHDMIExternalDisplay()
+        #else
+        let anticipatesReceiver = false
+        #endif
+        guard airPlayActive || anticipatesReceiver else { return (url, session.servingMasterPlaylist) }
         // A flag kept through a teardown (`externalPlaybackEdgeIsTeardown`) whose route has since left the
         // receiver: serve the loopback, as for any session without AirPlay. On macOS also a host built anew,
         // whose player no picker has routed.
-        guard wirelessAirPlayRouteHolds else {
+        guard anticipatesReceiver || wirelessAirPlayRouteHolds else {
             EngineLog.emit("[AirPlay] airPlayActive true -> false at load: the route left the receiver", category: .engine)
             airPlayActive = false
             applyAirPlayImpliedNativeRendering(wirelessActive: false)

@@ -48,6 +48,12 @@ The native path works in four steps:
 3. A local HTTP server on an ephemeral port serves them. The player is handed `127.0.0.1:<port>/<session-token>/...`.
 4. `AVPlayer` plays that playlist. Apple's stack does all decode, all HDR / Dolby Vision signaling over HDMI, and all audio routing.
 
+A CarPlay host can request the receiver URL before the wireless route engages
+(see [LoadOptions](api.md#starting-live-video-on-a-carplay-receiver)). When the
+route arrives, the engine keeps the current item if its playlist URL still matches
+and the server is listening. A receiver rejecting a master with `-11870` gets one
+media playlist fallback. This refusal says nothing about the display's HDR support.
+
 The server listens on all interfaces so an AirPlay receiver can reach it over the LAN. It is protected by:
 
 - a per-session path token,
