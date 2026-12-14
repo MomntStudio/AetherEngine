@@ -54,6 +54,12 @@ route arrives, the engine keeps the current item if its playlist URL still match
 and the server is listening. A receiver rejecting a master with `-11870` gets one
 media playlist fallback. This refusal says nothing about the display's HDR support.
 
+On iOS, a live load with `startsOnExternalReceiver` uses the native player
+when declared H.264 interlace alone would otherwise select local software
+decoding. The receiver can then take the first item. This gives up local
+deinterlacing for that load. A forced software path or HDMI keeps its usual
+routing. Software-only live codecs still have no receiver transcode.
+
 The server listens on all interfaces so an AirPlay receiver can reach it over the LAN. It is protected by:
 
 - a per-session path token,

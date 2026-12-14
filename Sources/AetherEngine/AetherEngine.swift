@@ -6787,17 +6787,27 @@ public final class AetherEngine: ObservableObject {
                 codecID: detectedCodecID,
                 fieldOrder: detectedFieldOrder,
                 spsIndicatesInterlaced: spsIndicatesInterlaced)
-        interlaceRouteReceiverAtLoad = declaredInterlaceRoutesSoftware ? airPlayVideoReceiver : nil
+        #if os(iOS)
+        let preparesInterlace = VideoRoutingPolicy.preparesLiveInterlaceForReceiver(
+            declaredInterlaceRoutesSoftware: declaredInterlaceRoutesSoftware, options: options,
+            wiredHDMI: options.startsOnExternalReceiver && Self.isWiredHDMIExternalDisplay())
+        #else
+        let preparesInterlace = false
+        #endif
+        // A prepared live item stays native for this load. A pending route must
+        // not immediately trigger a second load back onto the software layer.
+        interlaceRouteReceiverAtLoad = declaredInterlaceRoutesSoftware && !preparesInterlace ? airPlayVideoReceiver : nil
+        let interlaceReceiver = airPlayVideoReceiver || preparesInterlace
         // With the transcode route on, the receiver gets this source deinterlaced instead; the route is
         // decided below, after the frame sample, and falls back to this rule where it is not taken.
         if !options.transcodesVideoForAirPlayReceiver,
            VideoRoutingPolicy.declaredInterlaceYieldsToAirPlayReceiver(
             declaredInterlaceRoutesSoftware: declaredInterlaceRoutesSoftware,
-            airPlayVideoReceiver: airPlayVideoReceiver) {
+            airPlayVideoReceiver: interlaceReceiver) {
             useSoftwarePath = false
             requiresDeinterlaceWarmup = false
             EngineLog.emit(
-                "[AirPlay] AE#1070 interlaced H.264 with a video receiver on the wireless route: taking the "
+                "[AirPlay] AE#1070 interlaced H.264 for a video receiver: taking the "
                 + "native route so the receiver gets the picture, without this device's deinterlacer",
                 category: .engine)
         }
@@ -7088,11 +7098,11 @@ public final class AetherEngine: ObservableObject {
            sourceUpscalePlan == nil, sourceVideoProcessingPlan == nil,
            VideoRoutingPolicy.declaredInterlaceYieldsToAirPlayReceiver(
                declaredInterlaceRoutesSoftware: declaredInterlaceRoutesSoftware && !frameSampleRefutesInterlace,
-               airPlayVideoReceiver: airPlayVideoReceiver) {
+               airPlayVideoReceiver: interlaceReceiver) {
             useSoftwarePath = false
             requiresDeinterlaceWarmup = false
             EngineLog.emit(
-                "[AirPlay] AE#1070 interlaced H.264 with a video receiver on the wireless route: taking the "
+                "[AirPlay] AE#1070 interlaced H.264 for a video receiver: taking the "
                 + "native route so the receiver gets the picture, without this device's deinterlacer",
                 category: .engine)
         }

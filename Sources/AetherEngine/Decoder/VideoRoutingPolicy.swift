@@ -135,6 +135,15 @@ enum VideoRoutingPolicy {
         return fieldOrder == AV_FIELD_UNKNOWN && spsIndicatesInterlaced
     }
 
+    /// Waiting for AVPlayer to report a receiver cannot work if software decoding
+    /// prevents us from creating that player in the first place.
+    static func preparesLiveInterlaceForReceiver(
+        declaredInterlaceRoutesSoftware: Bool, options: LoadOptions, wiredHDMI: Bool
+    ) -> Bool {
+        declaredInterlaceRoutesSoftware && options.isLive && options.startsOnExternalReceiver
+            && options.preferredDecodePath != .software && !wiredHDMI
+    }
+
     /// AE#1070: true when interlaced H.264 that the declared-interlace rule alone sends to software
     /// should take the native route instead, because a wireless AirPlay receiver that shows video holds
     /// the route. The software host's layer stays on the device, so the receiver would get sound only;

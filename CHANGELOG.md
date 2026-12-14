@@ -16,6 +16,8 @@ the public-API contract.
 
 ### Fixed
 
+- **Interlaced H.264 live channels can reach a pending CarPlay receiver.** Waiting for a confirmed video route could leave the picture on the phone before a player existed to transfer it.
+
 - **Live receiver startup counts only advertised media.** The first playlist could open one segment short because the startup check counted the segment it removed.
 
 - **An origin limited to one request skips the carriage probe only where the watchdog can judge.** The live probe that checks whether an HLS channel really carries HEVC opens requests beside the stream. A host that sets `maxConcurrentSourceRequests` to 1 skips it for a master that advertises video, which the watchdog judges after its grace. A direct media playlist is still probed: the watchdog disarms without master evidence, and skipping the probe there left HEVC-in-MPEG-TS channels playing sound with no picture.

@@ -26,6 +26,27 @@ struct Issue1070AirPlayInterlaceTests {
         }
     }
 
+    @Test("A live receiver can need the native item before the wireless route exists")
+    func preparedLiveReceiver() {
+        var options = LoadOptions()
+        let interlaced = declaredInterlaceRoutes(AV_CODEC_ID_H264, AV_FIELD_TT)
+        func prepares(_ options: LoadOptions, wired: Bool = false, eligible: Bool = true) -> Bool {
+            VideoRoutingPolicy.preparesLiveInterlaceForReceiver(
+                declaredInterlaceRoutesSoftware: eligible && interlaced, options: options, wiredHDMI: wired)
+        }
+        options.isLive = true
+        #expect(!prepares(options))
+        options.startsOnExternalReceiver = true
+        #expect(prepares(options))
+        #expect(!prepares(options, wired: true))
+        #expect(!prepares(options, eligible: false))
+        options.isLive = false
+        #expect(!prepares(options))
+        options.isLive = true
+        options.preferredDecodePath = .software
+        #expect(!prepares(options))
+    }
+
     @Test("an audio-only or unknown receiver keeps the software deinterlacer")
     func audioOnlyReceiverKeepsDeinterlacer() {
         for (wireless, shows) in [(true, false), (false, true), (false, false)] {
