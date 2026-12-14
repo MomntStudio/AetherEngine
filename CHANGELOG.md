@@ -16,6 +16,8 @@ the public-API contract.
 
 ### Fixed
 
+- **Live receiver startup counts only advertised media.** The first playlist could open one segment short because the startup check counted the segment it removed.
+
 - **An origin limited to one request skips the carriage probe only where the watchdog can judge.** The live probe that checks whether an HLS channel really carries HEVC opens requests beside the stream. A host that sets `maxConcurrentSourceRequests` to 1 skips it for a master that advertises video, which the watchdog judges after its grace. A direct media playlist is still probed: the watchdog disarms without master evidence, and skipping the probe there left HEVC-in-MPEG-TS channels playing sound with no picture.
 
 - **A background rebind covers the subtitle proxy and seeks, and reloads once.** The remote-HLS proxy that serves sidecar subtitles is a second loopback server, and the background resume checked only the session's own, so a film with sidecar subtitles on an AirPlay receiver still met a dead port. A seek in the background (a lock-screen skip while paused) now checks too, and a failed rebind starts one reload rather than one per check, logging a refused reload instead of dropping it.

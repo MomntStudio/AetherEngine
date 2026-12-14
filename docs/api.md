@@ -1810,6 +1810,8 @@ use them with live ingest (`nativeRemoteHLS = false`) and the standard join prof
   audio and I-frame renditions and HDR signalling.
 - `livePlaylistOmitsFirstSegment` skips segment zero as soon as another segment
   exists. The receiver can then distinguish a sliding live window from an event.
+  Only listed segments count towards the startup holdback. The first-serve
+  deadline still permits a shorter window on a slow source.
 - `startsOnExternalReceiver` prepares the first loopback item for a wireless receiver
   on iOS. Without a LAN address the engine keeps the local URL. The actual route
   still controls external playback and disconnects.
