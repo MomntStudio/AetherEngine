@@ -20,11 +20,17 @@ the public-API contract.
 
 ### Changed
 
-- **The engine no longer sets Remote IO's undocumented media clock property unless asked (tvOS, experimental,
-  AE#1302).** App Store Review Guideline 2.5.1 allows public APIs only. `LoadOptions.audioBitstreamMediaClock` brings
-  it back. A host that sends bitstreams needs it: without it, a Samsung HW-Q990F and a Denon AVR-X1700H played every
-  format tested as noise, DD+ in stereo included.
-  `AETHER_BITSTREAM_REMOTEIO_MEDIA_CLOCK` replaces `AETHER_BITSTREAM_REMOTEIO_NO_MEDIA_CLOCK`.
+- **Bitstream output in stereo works without undocumented API (tvOS, experimental, AE#1302).** Bursts need the
+  output on the HDMI device's clock. The engine now checks that before a stereo bitstream starts and, when it is
+  wrong, plays a moment of silent Atmos, which brings the clock back. That start takes about two seconds longer.
+  If the clock stays wrong, the track decodes instead of going out as noise.
+
+- **TrueHD bitstream output needs the new `BitstreamMediaClock` package trait and
+  `LoadOptions.audioBitstreamMediaClock` (tvOS, experimental, AE#1302).** Eight channels only work with a Remote IO
+  property Apple does not document, and App Store Review Guideline 2.5.1 allows public APIs only. The trait is off
+  by default, and the code is then not in the binary: TrueHD decodes and DTS-HD goes in stereo. Up to 7.85.0 the
+  engine set the property on every bitstream title. `AETHER_BITSTREAM_REMOTEIO_MEDIA_CLOCK` replaces
+  `AETHER_BITSTREAM_REMOTEIO_NO_MEDIA_CLOCK`.
 
 ### Fixed
 
@@ -44,6 +50,13 @@ the public-API contract.
 - **A background rebind covers the subtitle proxy and seeks, and reloads once.** The remote-HLS proxy that serves sidecar subtitles is a second loopback server, and the background resume checked only the session's own, so a film with sidecar subtitles on an AirPlay receiver still met a dead port. A seek in the background (a lock-screen skip while paused) now checks too, and a failed rebind starts one reload rather than one per check, logging a refused reload instead of dropping it.
 
 - **A resume in the background binds the loopback server again (AE#1217 follow-up).** An AirPlay receiver's remote or the lock screen can wake a suspended app without a foreground transition, so the listener iOS reclaimed in the suspension was never bound again and the receiver asked a dead port (`-1004`). `play()`, and a resume AVPlayer reports while the app is in the background, now run the same check `willEnterForeground` does.
+
+- **A decoded title loaded right over a bitstream title gets the old sample rate back (tvOS, experimental).** Without
+  a `stop()` in between, the output stayed at the bitstream's rate, up to 192 kHz, and tvOS resampled the sound.
+
+- **Play/Pause on the Siri Remote resumes a paused bitstream title (tvOS, experimental).** The first press paused and
+  every press after it did nothing, only Select resumed. The bitstream output keeps running through a pause, so tvOS
+  sends the button as a pause command, the same as in AE#1284. The engine now treats it as play there too.
 
 - **Segments reused after a stop report their frame times (AE#1319, reported by @samimt55).** With
   `LoadOptions.retainsSessionCacheAfterStop`, the next load of the same source plays the kept segments, and its
