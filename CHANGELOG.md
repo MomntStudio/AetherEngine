@@ -16,6 +16,13 @@ the public-API contract.
 
 ### Fixed
 
+- **A sequential origin faster than real time opens at 0.** AVPlayer opens the growing playlist three
+  target durations from its end, and the first one listed every segment the origin had delivered by then,
+  so a 70 s clip on a fast origin opened at 28 s. The seek to 0 meant to undo that is refused while the
+  held spans are still unpublished. Until AVPlayer asks for its first segment, the playlist now lists only
+  what the startup gate needs, and the item opens at 0 by itself. The TARGETDURATION covers the segments
+  not listed yet.
+
 - **Interlaced H.264 live channels can reach a pending CarPlay receiver.** Waiting for a confirmed video route could leave the picture on the phone before a player existed to transfer it.
 
 - **Live receiver startup counts only advertised media.** The first playlist could open one segment short because the startup check counted the segment it removed.
