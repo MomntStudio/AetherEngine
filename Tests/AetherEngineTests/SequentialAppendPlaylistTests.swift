@@ -107,11 +107,65 @@ struct SequentialAppendPlaylistTests {
     func planBoundsVisibleCount() {
         let provider = makeProvider(planCount: 2)
         for i in 0..<4 { provider.appendSequentialSegmentDuration(index: i, durationSeconds: 4.0) }
+        _ = provider.mediaSegmentURL(at: 0)
 
         let playlist = HLSLocalServer.buildMediaPlaylistText(provider: provider)
 
         #expect(segmentURIs(playlist) == ["seg0.mp4", "seg1.mp4"],
                 "a source running past its declared window must not outgrow the asset")
+    }
+
+    // MARK: - Where the item opens
+
+    /// AVPlayer opens an EVENT playlist three target durations from its end, at its start when it holds
+    /// less. A fast origin had eleven 4 s segments listed by the first read: the archive opened at 28 s.
+    @Test("a fast origin lists only its opening until the player asks for a segment")
+    func fastOriginOpensAtTheStart() {
+        let provider = makeProvider(planCount: 20)
+        for i in 0..<11 { provider.appendSequentialSegmentDuration(index: i, durationSeconds: 4.0) }
+
+        // AVPlayer reads the playlist more than once before it chooses where to open.
+        for _ in 0..<2 {
+            let opening = HLSLocalServer.buildMediaPlaylistText(provider: provider)
+            #expect(segmentURIs(opening) == ["seg0.mp4", "seg1.mp4"])
+            #expect(!opening.contains("#EXT-X-ENDLIST"))
+        }
+
+        _ = provider.mediaSegmentURL(at: 0)
+        let playing = HLSLocalServer.buildMediaPlaylistText(provider: provider)
+        #expect(segmentURIs(playing).count == 11, "from then on it lists everything that is finalized")
+    }
+
+    /// A finished playlist is VOD to AVPlayer, which opens it at the start whatever its length.
+    @Test("an archive complete before the first read is listed whole")
+    func completeArchiveIsListedWhole() {
+        let provider = makeProvider(planCount: 20)
+        for i in 0..<11 { provider.appendSequentialSegmentDuration(index: i, durationSeconds: 4.0) }
+        provider.markSequentialEnded()
+
+        let playlist = HLSLocalServer.buildMediaPlaylistText(provider: provider)
+        #expect(segmentURIs(playlist).count == 11)
+        #expect(playlist.contains("#EXT-X-ENDLIST"))
+    }
+
+    /// TARGETDURATION may not change in a playlist's life (AE#209: a stall at time zero).
+    @Test("the opening already states the target duration of the segments held back")
+    func targetDurationDoesNotMoveWhenTheRestAppears() throws {
+        let provider = makeProvider(planCount: 20)
+        for (i, seconds) in [4.0, 4.0, 4.0, 7.2, 4.0].enumerated() {
+            provider.appendSequentialSegmentDuration(index: i, durationSeconds: seconds)
+        }
+        func target(_ playlist: String) -> Substring? {
+            playlist.split(separator: "\n").first { $0.hasPrefix("#EXT-X-TARGETDURATION:") }
+        }
+
+        let opening = HLSLocalServer.buildMediaPlaylistText(provider: provider)
+        #expect(!opening.contains("#EXTINF:7.200"))
+        _ = provider.mediaSegmentURL(at: 0)
+        let playing = HLSLocalServer.buildMediaPlaylistText(provider: provider)
+        #expect(playing.contains("#EXTINF:7.200"))
+        #expect(target(opening) == "#EXT-X-TARGETDURATION:8")
+        #expect(target(playing) == target(opening))
     }
 
     // MARK: - Startup gate (#370)

@@ -180,6 +180,9 @@ protocol HLSSegmentProvider: AnyObject {
     /// AE#454: which segment a rejoin wants the NEXT item to start on, and how far into it. nil on
     /// every build except the ones between an in-place rejoin swap and the item it placed running.
     var liveRejoinStart: (segmentIndex: Int, secondsIntoSegment: Double)? { get }
+    /// The longest segment an append playlist will list, which may not be listed yet. 0 on every other
+    /// playlist type.
+    var longestSequentialSegmentSeconds: Double { get }
 
     /// AE#454 round 2: tell the provider what this build actually served for that placement, and from
     /// which first segment, so the item's axis is a statement rather than a later reconstruction.
@@ -245,6 +248,7 @@ extension HLSSegmentProvider {
     func iFrameSegment(at index: Int) -> Data? { iFrameSegment(at: index, isAbandoned: { false }) }
     var liveTargetSegmentDuration: Double? { nil }
     var liveRejoinStart: (segmentIndex: Int, secondsIntoSegment: Double)? { nil }
+    var longestSequentialSegmentSeconds: Double { 0 }
     func noteServedLiveRejoinPlacement(timeOffset: Double, firstVisible: Int) {}
     func noteServedLiveItemAxis(firstVisible: Int) {}
     var liveBlockingReloadEnabled: Bool { true }
@@ -2270,7 +2274,7 @@ final class HLSLocalServer: @unchecked Sendable {
                               || provider.liveOutageEndlist))
         let typeIsLive = (provider.playlistType == .live && !snapshot.endlistAdded && !liveOutage)
 
-        var maxDuration: Double = 0
+        var maxDuration: Double = provider.longestSequentialSegmentSeconds
         for i in firstVisible..<count {
             maxDuration = max(maxDuration, provider.segmentDuration(at: i))
         }
@@ -2358,7 +2362,7 @@ final class HLSLocalServer: @unchecked Sendable {
         // (2) transcode warm-up stall) and by the observed upstream arrival cadence (bursty ingest). The
         // SAME derivation feeds the startup cushion (LiveEdgePolicy.startupCushionSatisfied), so the depth
         // the cushion builds to matches the holdback AVPlayer computes from this value.
-        var maxDuration: Double = 0
+        var maxDuration: Double = provider.longestSequentialSegmentSeconds
         for i in firstVisible..<count {
             maxDuration = max(maxDuration, provider.segmentDuration(at: i))
         }

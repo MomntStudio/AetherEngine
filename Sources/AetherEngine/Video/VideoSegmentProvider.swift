@@ -1125,6 +1125,33 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         return advertisedSeconds > Double(target)
     }
 
+    /// How many entries the playlist lists until the player asks for its first segment: the fewest the
+    /// startup gate accepts, which is what an origin at real time has by then.
+    ///
+    /// AVPlayer opens an EVENT playlist three target durations from its end, and at its start only when
+    /// it holds less than that. An origin faster than real time had eleven segments listed by the first
+    /// read, and the archive opened 28 s in. Listing fewer beats seeking back: a seek shows the wrong
+    /// picture first, and on an archive complete by the first reload it left AVPlayer unwilling to read
+    /// past the end of its first playlist, a 12 s stall.
+    static func sequentialOpeningCount(durations: [Double], longestSegment: Double) -> Int {
+        var seconds = 0.0
+        for (index, duration) in durations.enumerated() {
+            seconds += duration
+            if sequentialStartupCoversFirstReload(advertisedSeconds: seconds, longestSegment: longestSegment) {
+                return index + 1
+            }
+        }
+        return durations.count
+    }
+
+    /// The longest finalized segment of a sequential session, listed yet or not, so the TARGETDURATION
+    /// does not move when the rest of the playlist appears.
+    var longestSequentialSegmentSeconds: Double {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _seqLongestAdvertised
+    }
+
     init(
         cache: SegmentCache,
         segments: [HLSVideoEngine.Segment],
@@ -1522,7 +1549,12 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
             // Only finalized segments are visible (their EXTINF is real); the playlist grows as
             // the producer cuts and completes with ENDLIST at true source EOF. The plan bounds
             // the count so a source running past the declared window cannot outgrow the asset.
-            let visible = min(_seqDurations.count, segments.count)
+            let finalized = min(_seqDurations.count, segments.count)
+            // Until the first segment request the player is still deciding where to open.
+            let visible = _mediaFetchCount > 0 || _seqEnded
+                ? finalized
+                : min(finalized, Self.sequentialOpeningCount(durations: _seqDurations,
+                                                             longestSegment: _seqLongestAdvertised))
             return (visible, 0, refreshCounter, _seqEnded, 0)
         }
         return (segments.count, 0, refreshCounter, false, 0)
