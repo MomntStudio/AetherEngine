@@ -89,7 +89,7 @@ Every 240 input frames the decoder logs what the deinterlace graph cost its thre
 - `builds` appears only when a graph was built in the window: the first frame, after a seek, at an inverse telecine cadence break. It gives the count and their total time, which also counts into `max` and `held`.
 - `push` is `av_buffersrc_add_frame_flags` (plus the check that the standing graph still fits the frame). It only queues the frame (no `AV_BUFFERSRC_FLAG_PUSH`), so it reads near zero.
 - `pull` is every `av_buffersink_get_frame` after it. The whole graph runs here: the upload, the GPU filters with their waits, and the CPU cadence filters.
-- `transfer` is the `VTPixelTransferSession` copy of each output frame out of FFmpeg's pool, on the GPU engine. The CPU engine shows `convert` instead, the `sws_scale` into a pixel buffer.
+- `transfer` is the `VTPixelTransferSession` copy of each output frame out of FFmpeg's pool, on the GPU engine. It reads near zero under the upscaler, which takes the frame without that copy. The CPU engine shows `convert` instead, the `sws_scale` into a pixel buffer.
 - `max` is the worst single input frame's build, push, pulls and copies.
 - `out` counts every frame the graph returned, including second fields dropped for a missing timestamp on live TS, so the output interval reflects the graph's own rate.
 - `decode` is the time this thread spent in `avcodec_send_packet` and `avcodec_receive_frame`. Under frame threading most decoding happens on libavcodec's worker threads, so this is the wait, not the whole decode.
@@ -118,7 +118,9 @@ Playback stays on the software presentation route, because AVPlayer's HLS path d
 H.264, and HEVC whose `hvcC` does not open a `HardwareVideoDecoder` session (in-band parameter sets, Annex-B extradata, so every live MPEG-TS), decode in `SoftwareVideoDecoder`. By default that is libavcodec on the CPU. With `LoadOptions.softwarePathHardwareDecode` on, the same decoder attaches a VideoToolbox device (`hw_device_ctx`) and its `get_format` picks `AV_PIX_FMT_VIDEOTOOLBOX`.
 
 - libavcodec still parses the stream, so A53 captions, timestamp repair, SAR and the colour backfill work as on the CPU.
-- A progressive frame is copied GPU-side into the decoder's own pool (`VTPixelTransferSession`), the same copy the hardware deinterlacer's frames take.
+- A progressive frame is copied GPU-side into the decoder's own pool (`VTPixelTransferSession`), the same copy the hardware deinterlacer's frames take. A buffer from FFmpeg's pool must never reach the display layer: on tvOS the direct video plane wedges on the first one (#107).
+- Under the upscaler that copy is skipped (`handsPoolFramesToStage`). The upscaler only reads its input and writes its own pool, so the decoder hands each frame over as decoded, marked for `PoolFrameCopier`. A frame the upscaler passes through (the stage still building, a format it does not take, a failure, the stage switched off) is copied on its way to the renderer instead, and dropped if that copy fails. Only a frame already in the decoder's own format is handed over. The `[SWDecoder] VideoToolbox frames go to the stage without the pool copy` line says it is in use, once per decoder. Skipping it saved 1.1 ms per 720p frame and 1.6 to 1.7 ms per 1080p frame on an M1 Max ([measurements.md](measurements.md#pool-copy-under-the-upscaler)).
+- A frame from the deinterlace graph is handed over too, with a reference to it that the stage keeps until the frame is delivered. Its buffer comes from FFmpeg's hwframes pool, an `AVBufferPool` that hands the same buffer to the next field as soon as the last reference to the frame goes, whatever retains the `CVPixelBuffer`. So the decoder parks a clone of the frame with `PoolFrameCopier.hold(_:for:)`, the stage takes it in `submit` and lets it go in `hand`, after the pass-through copy, and the pool allocates a new buffer for the next field meanwhile. A hold no stage took is dropped when delivery returns. Without the reference the upscaler would read the next field's pixels (AE#1266 review). The decoder's own output wraps a buffer that is reused only once nothing holds it, so it needs no hold.
 - An interlaced frame is read back to memory (`av_hwframe_transfer_data`) and goes through the deinterlacer like a CPU-decoded one.
 - When VideoToolbox refuses the stream at `get_format`, libavcodec decodes it in software in the same session. When it accepts the stream but fails `SoftwareVideoDecoder.videoToolboxFailuresBeforeSoftware` packets before its first frame, the decoder reopens in software and continues from the next keyframe.
 - `[SWDecoder] VideoToolbox decodes` or `[SWDecoder] VideoToolbox refused` says which happened, once per session.
@@ -126,8 +128,11 @@ H.264, and HEVC whose `hvcC` does not open a `HardwareVideoDecoder` session (in-
 - HEVC whose config record VideoToolbox refused a hardware session for stays on the CPU (HEVC Rext on an A10X or an Intel Mac). libavcodec only enables hardware for HEVC instead of requiring it, so the hwaccel would open Apple's software HEVC decoder, which is slower than libavcodec and never fails, so the fallback never fires. A record the probe cannot judge (Annex-B, in-band parameter sets) still tries the hwaccel.
 - The hardware context decodes on one thread. The VideoToolbox hwaccel is not thread-safe, so libavcodec's frame threading would run it one frame at a time anyway, and each extra thread only adds a frame of delay and one more hardware surface in flight.
 - `[SWDecoder] VideoToolbox hwaccel did not open` says when the hardware context failed to open and the session runs on the CPU.
+- `activeVideoDecoder` says `VideoToolbox H264 (HW)` (or `HEVC`) while the hwaccel decodes. It reads that from the open on, and switches to `libavcodec ... (SW)` when VideoToolbox refuses the stream or the decoder falls back (`SoftwareVideoDecoder.onVideoToolboxDecodeChange`). Before Sodalite#276 it said `(SW)` for every hwaccel session.
 
 The option is off by default: it trades a CPU decode the device can keep up with for one more session on the hardware decoder. A 2160p50 HEVC live channel on an A10X Apple TV is the case it is for: libavcodec reaches 35 to 38 fps there.
+
+**A session only a stage moved here decodes in VideoToolbox anyway** (Sodalite#276). When the upscaler or the picture processing took a source that would otherwise have played natively (`sourceSoftwareOnlyForUpscale`, `sourceSoftwareOnlyForVideoProcessing`), the host takes the hwaccel without the option (`softwarePathPrefersVideoToolbox`). Natively VideoToolbox would have decoded that stream, so the trade above does not apply, and the CPU it saves is headroom for the stage. On an A15 Apple TV, 1080p25 H.264 under Lanczos took 72% of a core decoded on the CPU and 17% through VideoToolbox ([measurements.md](measurements.md#hardware-decode-under-the-upscaler-sodalite276)). A source that was on the software path for its own reasons (interlaced H.264, live MPEG-TS, a format AVPlayer refuses) still follows the option.
 
 ### VideoToolbox output metadata
 
@@ -174,6 +179,12 @@ At `close()` the decoder logs how each frame went: `output metadata over N frame
 
 **The renderer's format description follows the HDR10 values.** `SampleBufferRenderer` reuses one format description while the frames look the same. Its cache key includes the frame's mastering display and content light level bytes, so a change of those values at the same size and colour gets a new description (`FormatDescriptionFollowsHDR10MetadataTests`).
 
+**The libavcodec decoder attaches a colour space to SDR frames.** VideoToolbox's frames carry `kCVImageBufferCGColorSpaceKey` beside their colour tags. Without it macOS draws a BT.709 frame with a darker curve, though its pixels and tags are the same. So `SoftwareVideoDecoder` attaches `ColorAttachments.colorSpace(for:)` of the frame's tags, and a title looks the same on this host as on the native route. Numbers: [measurements.md](measurements.md#colour-space-on-sdr-software-frames).
+
+- **Deinterlaced frames:** they get it too, from either deinterlacer. It replaces what the GPU deinterlacer wrote.
+- **BT.470 tags (old PAL and NTSC):** for these the GPU deinterlacer also writes `kCVImageBufferGammaLevelKey` (2.8 or 2.2) and makes its space from it, which draws PAL far too dark. The decoder removes the key. A stream that started progressive has a format description without it, and CoreMedia refuses to build a sample from that description and a frame that has the key.
+- **HDR:** the decoder attaches none to a PQ or HLG frame, nor to any frame of a stream with a Dolby Vision record.
+
 **AV1 Dolby Vision RPU path.** (The RPU is the per-frame Dolby Vision metadata.) This path reuses that owned output, or makes its own copy, before changing buffer and IOSurface metadata. If copying fails, it delivers the original without setting or clearing RPU keys, including when RPU attachment is disabled.
 
 ### Clock and transport
@@ -202,6 +213,19 @@ After arming, a rate correction runs on the main actor next to those transport c
 - Stop and teardown clear the visible frame (the default).
 - `SoftwarePlaybackHost.seek()` passes `false`. The previous frame stays up until the keyframe after the seek decodes, instead of flashing black on slow sources like MPEG-2.
 - This matches the native path, which also holds the frame through a seek (#90).
+
+### Decoding during the play gate (AE#800)
+
+A fresh software VOD load starts its loops before the play gate, the wait for the panel's mode switch, and holds what they decode until the gate is over.
+
+- **Why.** The decode from the keyframe before the start position up to it can take seconds (2.6 to 2.8 s for 4K AV1 in libdav1d on an Apple TV 4K). Started only after the gate, it came on top of the switch (2.4 to 2.9 s there), and the first picture was about 2 s later than on engines before the gate (7.44.0).
+- **What is held.** Frames that would go to the layer wait in `SampleBufferRenderer` (`holdHandover`). The cap is enough frames to cover the clock's preroll (`videoPrerollSeconds`) at the stream's rate: 4 at 24 fps, 9 at 60 fps, 3 without a rate (`playGateHeldFrameCap(frameRate:)`). A full hold reads as `isReadyForMoreMediaData == false`, so the loops park on their usual back-pressure and the rest stays compressed. The cap is checked before a packet is decoded, so a frame already in the decoder can still land on top. Audio waits in `AudioOutput` (`holdEnqueue`) instead of the renderer. A flush or stop drops both.
+- **The arrival-order floor.** On the FEL route the renderer promises the layer a minimum upcoming time as frames go out. A frame that is held has not gone out, so its promise waits too and is made at the release. Made earlier, the layer would read every released frame as late.
+- **The release.** `releasePlayGateHold()` runs after the audio session is activated and the Atmos activator has started, right before `play()` or the paused mount. It hands the frames over off the main actor, where the frame-time observer and the handover hook expect to run. So the layer gets nothing during the switch, and the audio renderer gets nothing before the activation (AE#1099, AE#549), as before. The synchronizer is set up earlier now: the layer is attached and the clock anchored at rate 0 during the gate. Neither sends anything to the audio route.
+- **The clock.** The loops run as under a pause before the first frame (Sodalite#104), so the clock arms at rate 0. `play()` then starts it through the video preroll, which finds the frames it needs already in the layer.
+- **Only VOD with video.** A live join keeps starting after the gate, at the edge, and an audio-only source has no picture to wait for. A track reload has no gate and is unchanged.
+
+The log names both ends: `[SWHost] AE#800: decoding during the play gate` and `AE#800: play gate open; released N held frame(s) and M audio buffer(s)`.
 
 ### Rebuffering on the on-demand loop
 
@@ -246,6 +270,7 @@ A seek closes the arm again. Why both conditions:
 **The channel layout on the format description must name the order the resampler wrote** (#401). `AudioDecoder` resamples into the layout from `makeResamplerOutputLayout` and stamps the tag from `audioChannelLayoutTag`. If the two disagree, the renderer places audio where the decoder never put it ([what a mismatch did](measurements.md#software-channel-layout-mismatch)). Above 8 channels only a wide PCM source gets there. The resampler writes the bed's own order (`WidePCMLayout.outputLayout`), and the description carries the bed's `Atmos_*` tag.
 
 - The two functions live side by side. A test holds them against each other twice: once structurally, and once by rendering each channel through a real downmix.
+- **7.1 is `WAVE_7_1`** (L R C LFE Rls Rrs Ls Rs, AE#1313). CoreAudio calls FFmpeg's back pair the rear surrounds and its side pair the surrounds. A stereo downmix places both pairs alike, so the test also pins the two pairs by label.
 - 6.1 is the one channel count CoreAudio has no matching tag for. So the resampler is pointed at 6.1(back), rather than leaving the common tags for a `UseChannelDescriptions` layout.
 
 **Audio timestamps come from a sample count.** `AudioDecoder` stamps each `CMSampleBuffer` from a running sample count anchored to the first frame (`AudioClockAnchor`), not from the container's rounded per-packet PTS.
@@ -283,7 +308,9 @@ These all follow that holdback:
 - the live-edge tolerance,
 - a rebuffer's resume cushion (`newest source PTS - clock`, on top of the audio lead, since the pump caps that lead at `targetLeadSeconds`).
 
-A continuous source keeps the values above.
+A continuous source keeps the values above. A raw source that turns out to send in bursts gets the same holdback, sized from the longest recent gap the ring reader saw without new media (`LiveBurstCadenceMeter`, gaps under 2 s do not count). The reader runs ahead of playback whatever the transport does, so its gaps are the source's. A wait the engine puts on it (a DVR recovery or a seek window) closes no gap.
+
+Before the first gap is measured, the unit comes from one of two places. An origin seen before brings its remembered unit (`LiveSourceCadenceMemory`, kept in the caches directory). A join on an unknown origin whose source no longer flows once the connect burst has landed assumes a 10 s unit (`SoftwareLiveHoldback.assumedBurstUnitSeconds`) and starts that holdback back. The check runs at the moment the join decides anyway, so it adds no time. A measured gap always replaces either, and 12 s of steady delivery drops an assumed unit and records the origin as continuous. See [formats.md › Raw MPEG-TS that arrives in bursts](formats.md#raw-live-mpeg-ts-and-the-live-join).
 
 **Resume after a source pause.** A paused source comes back in one of two ways:
 
@@ -321,21 +348,37 @@ With `LoadOptions.upscalesLowResolutionVideo` (#846, AE#1039), `load()` asks `Up
 
 `upscaleScaler = .lineArt` also takes 10-bit and 1080p. `upscalesFullHDVideo` takes sources larger than 1280x720 up to 1920x1080 (8 or 10-bit) for `.lanczos`; with both options on, the source's size picks the scaler (`UpscaleSizePolicy`), at load and on a mid-stream size change. A plan whose stage gave up earlier in this process (`UpscaleFailureMemory`) is not taken again at that rate or a faster one.
 
-**Where it runs.** A taken route moves the session to the software host, also when it would otherwise have played natively (`sourceSoftwareOnlyForUpscale`). The host wraps its decoder's frame handler (`UpscalingFrameHandler`), and `FrameUpscaler` runs on every decoded frame:
+**Where it runs.** A taken route moves the session to the software host, also when it would otherwise have played natively (`sourceSoftwareOnlyForUpscale`). Such a session decodes H.264 and HEVC in VideoToolbox, as it would have natively ([Hardware decode for H.264 and HEVC](#hardware-decode-for-h264-and-hevc)). The host wraps its decoder's frame handler (`UpscalingFrameHandler`), and `FrameUpscaler` runs on every decoded frame:
 
-- `.automatic`: VideoToolbox low-latency super resolution on the Neural Engine where the device offers a scale factor, then MetalFX Spatial to the target size.
-- `.lineArt`: Anime4K's 2x upscale and restore networks as Metal compute kernels (`LineArtShaderSource`), then a bilinear resample.
+- `.automatic`: for SD (at most 1024x576), VideoToolbox low-latency super resolution on the Neural Engine, then Lanczos-3 from the ML output to the target size (`LanczosPlaneScaler`). Where the device offers no scale factor (an A12 Apple TV, or VT refused here before), the plan is `.lanczos` straight to the target (`UpscaleRouteDecision.makePlan`). Above SD the size policy hands the source to `.lanczos` too (`UpscaleRouteDecision.isAboveSD`, AE#1229).
+- Lanczos took MetalFX's place after the ML pass because the two score the same there, 49.26 against 49.23 VMAF NEG on MPEG-2 DVD frames, and without an ML pass Lanczos matches MetalFX (45.96 against 46.06) at a quarter of its cost ([measurements](measurements.md#which-scaler-below-1080p-ae1229)). The stage needs no MetalFX and no tvOS 27.2.
+- VT can round its output past the plan's estimate. Lanczos only scales up, so an ML output larger than the target on an axis builds the plan without its ML pass instead of failing the stage (`UpscalePlan.fitsTarget`, logged as `[Upscale] ML output ... exceeds the target`).
+- VT can hand back another 8-bit format than the decoder's (420f against 420v). The planes hold the same codes, so Lanczos reads them as they are and writes the decoder's format (`LanczosPlaneScaler.encode(outputFormat:)`), with no copy. Only an ML output that is the target already is copied, to change its format.
+- SD stays on the separable Lanczos-3 even where its ratio repeats (`UpscalePlan.ewaAboveSD`): it runs Lanczos only as the automatic route's fallback.
+- The simulator builds no stage, so the load refuses the automatic route there (`stageNotBuilt`).
+- `.lineArt`: Anime4K's networks as Metal compute kernels, the mode and size `LoadOptions.lineArt` asks for (`LineArtStage` runs any network's pass graph, `LineArtNetwork` and the generated `LineArtNetwork+*.swift` hold them), then a bilinear resample. Each network compiles on first use (`LineArtKernels`), so a session never compiles the large networks it does not run.
 - `.lanczos`: Lanczos-3 on the Y'CbCr planes, rows then columns in one kernel per plane, straight to the target (`LanczosPlaneScaler`, taps from `LanczosTaps`). No RGB texture and no colour arithmetic.
+- `.lanczos` with `LoadOptions.ewaLanczos`: libplacebo's EWA Lanczos on the same planes, one radial pass per plane (`EWAPlaneScaler`, weights from `EWATaps`). Only where the ratio repeats every 4 outputs or fewer (`EWATaps.repeats`), with a kernel generated for the plan and its weights compiled in; a target within 8 samples of such a ratio takes it, centered with a black border. Every other ratio runs the separable Lanczos-3, since EWA there costs ten times as much. See [api.md, `ewaLanczos`](api.md#ewalanczos).
 - The stage returns nil whenever the original frame should go out instead. Its VideoToolbox session is built off the decode thread (about 4 s cold on Apple TV), and frames pass through unchanged until it is ready.
 
 **Budget.** Over a 48-frame window the stage's mean time must stay under 90% of the frame interval. The time counted is how long each frame holds the decoder's thread ([two frames in flight](#two-frames-in-flight-on-the-gpu)).
 
-- An overrun first drops one rung: MetalFX after an ML pass, or the line-art restore pass and then line art itself, for the automatic scaler (8-bit below 1080p with a VT pass) or Lanczos (everything else, `lineArtFallback`).
-- Three ML failures in a row drop the VideoToolbox pass: MetalFX alone to the same target (AE#957). If the pass never delivered a frame, `MLRefusalMemory` stops offering ML factors for the process. An A12 Apple TV on tvOS 27.2 reports VT super resolution and fails every pass ([measurements](measurements.md#upscale-stage-on-the-a12-ae957)).
+- An overrun first drops one rung: the ML pass of an automatic stage (Lanczos alone to the same target, `MLCostMemory` remembers it for the process by ML output size and frame interval, so a later stage at least as heavy and as fast starts without it; a size change in the session still follows the options, and the memory decides per size, so a lighter size runs its ML pass again and is no longer degraded), or a line-art rung (`LineArtSettings.cheaper`: a size smaller in the same mode, then the bare upscale; `LineArtCostMemory` remembers each rung's overrun by its multiply-adds, so it covers every rung at least as heavy) and then line art itself, for the automatic scaler (8-bit below 1080p with a VT pass) or Lanczos (everything else, `lineArtFallback`), or EWA Lanczos for the separable Lanczos-3 (`EWACostMemory` remembers it for the process, by output samples times the filter footprint, and the session's plan drops EWA so a rebuilt host starts separable).
+- Three ML failures in a row drop the VideoToolbox pass: Lanczos alone to the same target, and at every later size of the session (AE#957).
+- After a line-art fallback, every later size picks by the fallback's own rule (`UpscaleRouteDecision.lineArtFallbackScaler`): the automatic route for 8-bit SD, Lanczos for anything else, 720p included.
+- A fallback built off the decoder's thread publishes the plan it asked for. If the stage builds another one (an ML output past the target runs Lanczos alone), the install publishes that plan instead. If the pass never delivered a frame, `MLRefusalMemory` stops offering ML factors for the process. An A12 Apple TV on tvOS 27.2 reports VT super resolution and fails every pass ([measurements](measurements.md#upscale-stage-on-the-a12-ae957)).
 - A further overrun, or three failures in a row of anything else, disables the stage for the session.
 - If only the stage had put a URL VOD session on the software path, the session is then rebuilt on the native path (`upscaleDisableReturnsToNative`).
 
-`$activeUpscale` publishes what runs. See [api.md, `upscalesLowResolutionVideo`](api.md#upscaleslowresolutionvideo). To time each plan on a device, [`aetherctl bench`](cli.md#bench) runs the real stage (`UpscaleBenchmarkStage`) for 480p and 720p automatic, 720p MetalFX only, both line-art rungs at 1080p, and Lanczos at 1080p.
+**Under a fill zoom the stage scales only what is on screen** (Sodalite#118). `setFillPictureArea` sends the stage the zoom and the view's size in pixels (`UpscaleWindowRequest`). `UpscaleRouteDecision.windowPlan` turns that into one separable Lanczos-3 pass from the visible part of the frame (fractional start and size, held in `LanczosTaps`) to the screen pixels it covers. The kernel is the same; taps at the window's edge read the real neighbours. The stage builds that plan next to the whole-frame one and parks the latter until the zoom ends. A switch is not a rung: no degraded flag and no cost memory, but an overrun or a failed build hands the zoom back to the compositor for the session.
+
+- Each windowed frame carries an `UpscaleWindowTag` (the window and the whole picture's size). The renderer reports the whole picture's size for it, so `softwareDisplaySize` and the zoom do not move, and records where the window changes.
+- `AetherPlayerView` lays the layer out to the window's part of the unzoomed plane, and the unchanged zoom carries it onto the screen pixels it was scaled for. Under a zoom the layer lies on its exact rectangle with `.resize`: the layer refits a frame of another shape when it is enqueued, not when it shows.
+- The engine switches the layout when the layer reads back a frame of the new window (`displayedPixelBuffer()`, mapped back to its tag by IOSurface, since the readback drops attachments). A plain layer with the frame on screen covers the switch from 50 ms before until the layout is there. Measured: [One pass under a zoom](measurements.md#one-pass-under-a-zoom-sodalite118).
+- A zoom that shows more of the picture is held until a window that covers it shows (at most 0.6 s, a paused live session until it plays), and a paused frame is decoded again for it.
+- The layout follows the transitions due by the shown frame's own time, which the renderer records per IOSurface, so a window that comes back after a quick off and on is not mistaken for the one still on screen.
+
+`$activeUpscale` publishes what runs. See [api.md, `upscalesLowResolutionVideo`](api.md#upscaleslowresolutionvideo). To time each plan on a device, [`aetherctl bench`](cli.md#bench) runs the real stage (`UpscaleBenchmarkStage`) for 480p and 720p automatic (ML, then Lanczos), Lanczos and EWA Lanczos at 480p and 720p, both line-art rungs at 1080p, Lanczos at 1080p, and EWA Lanczos at 1080p, 1916x1036 and 1904x800 (one case per kernel).
 
 **The frame chain** (`FrameChain`, AE#957) is what the line-art scaler runs on. It turns the 4:2:0 frame into a half-float RGB texture, runs its stages, and turns the result back into the input's format at the target size, all in one command buffer.
 
@@ -347,10 +390,11 @@ With `LoadOptions.upscalesLowResolutionVideo` (#846, AE#1039), `load()` asks `Up
 **Chroma siting.** Every scaler reads the 4:2:0 chroma where the frame's tag puts it and writes it back at the same spot (`ChromaSiting`, from `kCVImageBufferChromaLocationTopFieldKey`, else the bottom-field key). The output buffer keeps the input's tag, so the two have to agree.
 
 - The software decoder tags each 4:2:0 frame with the stream's `chroma_location`, as VideoToolbox does. An untagged frame counts as left-sited, the default of MPEG-2, H.264, HEVC and VC-1. DV 4:2:0 counts as left too, since its Cb and Cr sit on different rows.
-- The frame chain and the MetalFX conversion sample the chroma bilinearly at each luma sample's own position. The frame chain already sampled bilinearly, so its timings above stand. The MetalFX conversion read the nearest chroma sample before and now takes a filtered fetch per pixel.
+- The frame chain samples the chroma bilinearly at each luma sample's own position.
+- After the ML pass, Lanczos reads the siting from the source frame's tag, which the stage copies onto the ML output, since VideoToolbox's buffer may carry none. VT keeps the chroma where that tag puts it, so the copy is right. Measured on an M1 (2026-12-12) with a 720x480 frame whose luma and left-sited chroma both step at one column: the chroma edge should sit 1.0 output sample before the luma edge at 2x. Lanczos alone put it at 0.97, VT's 2x at 0.75 read as left-sited and 0.25 read as centred. Through ML 2x then Lanczos to 3240x2160 it lands 1.54 before the luma edge against 2.25 expected, so VT's own quarter-sample shift survives the Lanczos pass. Retagging could not remove it: centred would land 0.5 further off.
 - On the way back, a 2x2 block's chroma is the block's RGB taken at the chroma sample's position. That is the mean of the block for centred chroma and the mean of its left column for left-sited chroma, with no samples from outside the block.
 - On an axis where chroma sits on a luma sample, that is a point sample without a prefilter. In a same-size round trip it is the exact inverse of the read. A [1, 2, 1] prefilter would need the neighbouring block, which the line-art output kernel does not have, and at 2x the chroma in the scaled picture comes from the source's chroma plane, a quarter of the target width, so there is little for it to remove.
-- Lanczos scales the chroma plane on its own, so its chroma taps move each output sample's source position by the siting (`LanczosTaps`, `offset`).
+- Lanczos scales the chroma plane on its own, so its chroma taps move each output sample's source position by the siting (`LanczosTaps`, `offset`). EWA Lanczos places its chroma samples the same way (`EWATaps.position`); a frame with a siting not seen before compiles its chroma kernel on the encoding thread, once.
 - Before this, every scaler treated chroma as centred. Left-sited chroma came out half a target pixel to the right at 2x, a colour edge beside its luma edge. A same-size round trip blurred each chroma sample with its neighbours, by up to 72 codes (10-bit) on hard chroma edges in `ChromaSitingTests`.
 
 **Colour volume.** Each stage declares the colour volume of its output (`FrameChainStage.outputColorVolume`), and the chain writes the frames' HDR10 metadata from it. Without that, a stage that tone maps to the display's peak would still go out with the source's metadata, and the display would tone map a second time.
@@ -445,19 +489,19 @@ See [dolby-vision-fel.md, 5.2 Routing](dolby-vision-fel.md#52-routing) and [5.2.
 - The budget counts the time a frame holds the decoder's thread: waiting for a free slot, then encoding. In steady state that is the stage's cost per frame.
 - A frame that was in flight when its stage was rebuilt (an overrun rung, the ML fallback) is still delivered, but does not count against the new stage.
 - A completion only queues the frame's times, and the frame goes out at once. The stage counts them at its next frame, on the decoder's thread, so a completion never waits for the stage's lock.
-- The VideoToolbox super resolution pass runs off the decoder's thread too. The decoder's thread starts the pass and moves on. When VT answers, MetalFX is encoded and committed from VT's callback, so the next frame's ML pass (on the Neural Engine) overlaps this frame's MetalFX work (on the GPU).
-  - One ML pass at a time. The low-latency scaler numbers its frames, and the next frame's MetalFX work must be committed after this one's. So the decoder's thread waits for the pass before, and that wait counts in the budget: with ML slower than MetalFX, the budget measures the ML pass.
+- The VideoToolbox super resolution pass runs off the decoder's thread too. The decoder's thread starts the pass and moves on. When VT answers, Lanczos is encoded and committed from VT's callback, so the next frame's ML pass (on the Neural Engine) overlaps this frame's Lanczos work (on the GPU).
+  - One ML pass at a time. The low-latency scaler numbers its frames, and the next frame's Lanczos work must be committed after this one's. So the decoder's thread waits for the pass before, and that wait counts in the budget: with ML slower than Lanczos, the budget measures the ML pass.
   - The ML timeout (three frame intervals, at least 50 ms) is a timer. A pass that answers late keeps its buffers out of the pools until it does, as before.
-  - A stage replaced while its pass ran (the MetalFX-only fallback, a rebuild) delivers that frame as decoded.
+  - A stage replaced while its pass ran (the Lanczos fallback, a rebuild) delivers that frame as decoded.
 - `FrameChain.encode` and the upscaler's `encode` return the work uncommitted, because Metal takes a completion handler only before the commit. The synchronous `process` and `upscale` (tests, the probe) commit and wait; `upscale` also waits for an off-thread ML pass. The benchmark still runs the ML pass in line, so its wall time is one frame start to finish.
 
-**Shared Metal plumbing.** The frame chain, the upscaler's MetalFX path, the FEL composer and `GPUFrameConverter` make their plane textures, dispatch their kernels and hold their textures through one helper, `MetalFrameIO`. Their pipelines are compiled once per device and process (`MetalPipelineCache`).
+**Shared Metal plumbing.** The frame chain, the upscaler's Lanczos and EWA scalers, the FEL composer and `GPUFrameConverter` make their plane textures, dispatch their kernels and hold their textures through one helper, `MetalFrameIO`. Their pipelines are compiled once per device and process (`MetalPipelineCache`).
 
 A failed build of the frame chain or upscaler kernels is kept for 60 s, so it is not compiled again for every stage, and is then retried (review R-P4-1). Metal reports a compiler-service interruption under memory pressure with the same error a broken shader gets, and a failure kept for good left tone mapping and upscaling off until the app relaunched. The FEL composer keeps its failure for the process, because it asks for its pipelines on every frame and a retry would put a compile on the decode thread.
 
 A GPU without non-uniform threadgroups (the A10X in the first Apple TV 4K) cannot run `dispatchThreads`. There every kernel is dispatched in whole threadgroups, and each kernel's bounds guard drops the threads past the picture's edge.
 
-On the A12, 720p to 2160p through MetalFX holds the decoder's thread about 9.5 ms per frame instead of 29.5 ms. Numbers: [measurements.md › Two frames in flight on the A12](measurements.md#two-frames-in-flight-on-the-a12-ae957).
+On the A12, 720p to 2160p through MetalFX (the scaler the automatic stage ran then) held the decoder's thread about 9.5 ms per frame instead of 29.5 ms. Numbers: [measurements.md › Two frames in flight on the A12](measurements.md#two-frames-in-flight-on-the-a12-ae957).
 
 #### 10-bit AV1 conversion
 
@@ -467,6 +511,7 @@ The P010 conversion and film grain of 10-bit AV1 (`GPUFrameConverter`, [formats 
 - **Order.** Every frame of that decoder goes through the pipeline, one converted on the CPU included, so frames leave in decode order. The frame handler then runs on the pipeline's delivery queue.
 - **Buffers.** The converter has one set of per-frame buffers (uniforms, grain templates, scaling, offsets, staging) for each frame that can be on the GPU. A frame's work is encoded in the pipeline's `begin`, after the wait for a free slot, so the set it writes belongs to a frame already delivered.
 - **The picture.** The GPU reads dav1d's picture in place. The frame's work holds a reference to it until the work completes, because the decoder reuses its frame as soon as `submit` returns.
+- **Simulators copy.** On a simulator the picture always goes through the staging buffer (`GPUFrameConverter.readsInPlace`). The simulator's Metal driver shares a no-copy buffer through `xpc_shmem_create`, which traps on memory from `malloc`, and dav1d's pictures come from `av_malloc` (AE#1280). It traps instead of returning nil, so there is no failure to catch.
 - **Seeks.** Each frame carries the feed epoch it was emitted under (AE#492) and goes out only while that epoch is live. `flush()` moves the epoch on, so the frames still on the GPU are retired with the undecoded packets, and it waits for them before it returns. `drainForEndOfStream()` waits for the last frames, and `close()` for any left, so the host's own flush and drain order is unchanged.
 - **Failure.** A frame whose GPU work fails is converted with `sws_scale` when the work completes, without its grain, as when the waiting conversion fails. A frame that never reaches the GPU is converted on the decoder's thread. A frame neither converts is dropped, as the waiting conversion drops it, because its pixel buffer was never written. So the decoder commits the work in a `.later` step, whose `resume` can answer `.drop` once the work completed.
 - **Grain tables.** The frame's film grain tables (`AV1FilmGrainTables`) are built on the decoder's thread when its work is encoded. Their loops run with `while` over raw pointers, so a host's Debug build, which compiles the package unoptimised, keeps up too: written with `Array` and `for ... in` they took the whole frame interval there.
@@ -534,7 +579,7 @@ software ──► AudioDecoder CMSampleBuffers ──► AVAudioConverter (mono
 | Path | Reader | How |
 | --- | --- | --- |
 | Native | `LoopbackAudioReader` | Pulls the engine's own muxed fMP4 segments from the segment cache near the playhead and decodes their audio track out-of-band (libavcodec + libswresample). Each segment gets a fresh demux context that reads the init and fragment in place and discards every stream but the audio one (#910). Because it reads the mux, it follows the active audio track for free (the mux holds exactly the selected track, after the bridge), adds zero network load, and cannot stall playback. |
-| Remote HLS (direct AVPlayer ingest, no loopback, VOD and live) | `AudioTapHLSReader` | `AudioTapHLSVariantResolver` picks the active audio rendition or muxed variant. `AudioTapHLSFetcher` fetches and decrypts (AES-128 clear-key) self-contained TS / fMP4 segments, sending `LoadOptions.httpHeaders` like the player's asset (#119). The reader follows the playhead and decodes near it. |
+| Remote HLS (direct AVPlayer ingest, no loopback, VOD and live) | `AudioTapHLSReader` | `AudioTapHLSVariantResolver` picks the active audio rendition or muxed variant. `AudioTapHLSFetcher` fetches and decrypts (AES-128 clear-key) self-contained TS / fMP4 segments, sending `LoadOptions.httpHeaders` like the player's asset (#119). On VOD the reader follows the playhead and decodes near it. On a live playlist it starts at the segment under the playhead, so `sourceTime` is the time AVPlayer plays that audio. It places the playlist against AVPlayer's seekable end, which on a live item is the holdback point, not the end of the playlist: three target durations before it (measured on macOS 27.2, seekable end 18 s with 36 s loaded on a 6 x 6 s window). The segments between the playhead and the playlist end are the tap's read-ahead. The tap can see a new segment before AVPlayer reloads, and that fetch measures a segment early, so a later measurement can only move the placement forward. After a seek, Jump to Live, or falling behind, it re-anchors at the playhead and marks a discontinuity, and keeps the placement, since the item's timeline did not move. |
 | Software | `AVAudioConverter` sink on `SoftwarePlaybackHost` | Mirrors the host's PCM output. A track passed through compressed (E-AC-3 JOC) is side-decoded for the tap. |
 
 `AudioTapReaderSelection` picks the reader per session. `audioTapHasDeliverySource` tells the host app whether the current session can deliver at all, so a missing source fails loudly.
@@ -659,6 +704,14 @@ Ordinary live software playback with audio uses `DirectLiveAudioReadAhead` on th
 
 **What a record holds.** Payload, PTS/DTS, packet duration, position, flags, stream index, time base and every side-data entry. Neither decoded pictures nor source URLs are kept in metadata.
 
+**Two payload copies per packet.** Between the demuxer and the decoder a packet's payload is copied twice, once into the store and once out of it:
+
+- The intake keeps a reference to the demuxer's buffer (`av_buffer_ref`) instead of copying it.
+- The memory store writes the record straight into its chunk (`append(encoding:)`). The disk store still encodes it into `Data` for the file write.
+- On the memory store the consumer reads the record in place (`popRecord`) and copies the payload once into a padded buffer (`decodeForDecoder`). The disk store's `popRecord` reads the record into a `Data` first, then does the same. The decoder's `AVPacket` shares that buffer instead of copying it again.
+
+Before, the memory store made five payload copies per packet and four allocations, and the disk store three copies. The record layout on disk and in memory is unchanged.
+
 **What is not cached.** A source libavformat opens itself (a local path) stays on the direct loop. The spool exists to avoid a second trip to a source, and re-reading a local file is a page-cache hit.
 
 ### Storage
@@ -719,6 +772,10 @@ The cache frontier is how far ahead of the playhead the cache provably holds pla
 - When that point comes before the video keyframe in the spool, the restore starts there and the consumer drops the video records in between, so the decoder does not run a GOP it would throw away. Otherwise the restore is the keyframe's, as before.
 - No usable audio point means a cache miss and a source seek, never a silent hit. libavformat flags every packet of an intra-only audio codec as a key packet, TrueHD only on a major sync, so this only turns away audio that really cannot restart there.
 - A cache miss clears coverage and repositions the demuxer. Discarding the spool is the worker's job, not the seek's: removing every retained chunk costs more the longer the session has kept them, and no seek waits on it.
+- A cache miss first ends the packet read in flight with `interruptParkedPacketRead()`. That read is for a position the seek replaced, and it holds the demuxer's lock for all of `av_read_frame`. Without the interrupt, a second seek made while the first was still loading waited until the first position's bytes arrived before it could reposition.
+- Only a packet read is interrupted. When the lock holder is a reposition or a Matroska Cues load, the seek waits for it: matroska keeps a Cues parse cut short as a partial index for the rest of the session.
+- The interrupt ends with the read it was aimed at. The read lifts it as it returns, under the demuxer's lock, so the reposition and the new position's reads run normally. Lifted any earlier, the parked read sleeps on through the wake.
+- A queued reposition checks once more, after it takes the demuxer's lock, whether a newer seek replaced it. Otherwise a seek that was already waiting for the lock would use the newer seek's wake to reposition to a stale target.
 - Consumer generations and source epochs are separate counters. A cached seek must not discard a producer packet in flight, and a superseded consumer must not steal the first packet of a new source epoch.
 - Admission applies equally to packet, EOF, error and delayed end-of-media callbacks.
 - At EOF the VOD consumer parks until a new seek or stop.
@@ -729,6 +786,7 @@ This changes engine cache semantics, not host app UI.
 
 - Software `bufferedPosition` and `LiveTelemetry.cachedBytes` describe compressed coverage and residency.
 - `bufferedPosition` joins an audio gap shorter than half a frame (AE#1202). The audio coverage keeps a second, published copy of its ranges where each packet may join the range that ends just before it. Matroska millisecond timestamps jump by a tick or two, and the strict coverage splits there. A cached seek still uses the strict coverage, so it never trusts such a gap; only the published position does. Without that walk, a 43 s read-ahead was reported as 10 s and stopped moving at the first jump.
+- That needs the codec's sample geometry: AC-3, MPEG audio, AAC and E-AC-3 with a frame size, the WMA layouts, PCM, and since AE#1246 FLAC whose STREAMINFO declares one block size (min equal to max). FLAC 4096 at 48 kHz is 85.33 ms per block, so its millisecond timestamps leave a 1 ms gap every few packets; without the geometry `bufferedPosition` stopped at the first one. A codec without geometry (Opus, Vorbis, DTS, TrueHD, variable-block FLAC) stays strict in both copies.
 - `forwardBufferSeconds` stays the native player's loaded-range metric.
 - `displayCushionSeconds` still describes the small decoded queue.
 - Native HLS `residentRanges` and live DVR are not repurposed.

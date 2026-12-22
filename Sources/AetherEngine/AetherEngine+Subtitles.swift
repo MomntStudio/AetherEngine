@@ -324,6 +324,10 @@ extension AetherEngine {
         #if DEBUG
         if let factory = subtitleDrainDecoderFactoryForTesting { return factory(streamIndex) }
         #endif
+        if nativeVideoSession == nil && softwareHost == nil {
+            SubtitleDecoderOpenLog.note(stream: streamIndex, codec: nil, reason: "noPlaybackHost")
+            return nil
+        }
         return nativeVideoSession?.makeOverlayDecoder(streamIndex: streamIndex)
             ?? softwareHost?.makeOverlayDecoder(streamIndex: streamIndex)
     }
@@ -920,6 +924,7 @@ extension AetherEngine {
         if isCustom, customReader == nil { return }
         let headers = loadedOptions.httpHeaders
         let headerStore = sessionRequestHeaders
+        let sourceByteStore = self.sourceByteStore
         let decryption = loadedOptions.decryption
         let formatHint = customFormatHint
         let probesize = loadedOptions.probesize
@@ -928,7 +933,8 @@ extension AetherEngine {
         subtitleForwardPrefetchActiveLead = lead
         subtitleForwardPrefetchActiveRole = role
         subtitlePrefetchLandingRequestedAt = (anchor, currentSeekGeneration)
-        let link = SideReaderLinkArbiter(gate: sideReaderLinkGate)
+        var link = SideReaderLinkArbiter(gate: sideReaderLinkGate)
+        if sourceByteStore != nil { link.valveVideoLeadFloor = SideReaderLinkPolicy.valveVideoLeadFloorSeconds }
         subtitleForwardPrefetchTask = BlockingWork.detached(priority: .utility) { [weak self] in
             // #231: the loop used to end on the first failed read and only a seek or producer
             // re-anchor could bring it back, so a viewer who does not seek lost every cue beyond
@@ -974,7 +980,8 @@ extension AetherEngine {
                 guard let self else { return }
                 let outcome = await self.runSubtitleForwardPrefetchSession(
                     url: url, reader: attemptReader, formatHint: formatHint, headers: headers,
-                    headerStore: headerStore, decryption: decryption, startAt: resumeAt, callerProbesize: probesize,
+                    headerStore: headerStore, sourceByteStore: sourceByteStore,
+                    decryption: decryption, startAt: resumeAt, callerProbesize: probesize,
                     callerMaxAnalyzeDuration: maxAnalyzeDuration,
                     selectTitleID: titleID, store: store, leadSeconds: lead,
                     landingWindow: landingWindow, link: link)
@@ -1093,7 +1100,7 @@ extension AetherEngine {
     /// packets to the SubtitlePacketStore instead of decoded cues to native stores.
     nonisolated private func runSubtitleForwardPrefetchSession(
         url: URL, reader: IOReader?, formatHint: String?, headers: [String: String],
-        headerStore: RequestHeaderStore?, decryption: ClearKeyDecryption?,
+        headerStore: RequestHeaderStore?, sourceByteStore: SourceByteStore?, decryption: ClearKeyDecryption?,
         startAt: Double, callerProbesize: Int64?, callerMaxAnalyzeDuration: Int64?,
         selectTitleID: Int?, store: SubtitlePacketStore, leadSeconds: Double,
         landingWindow: SubtitleForwardPrefetcher.LandingWindow,
@@ -1101,8 +1108,10 @@ extension AetherEngine {
     ) async -> SubtitleForwardPrefetcher.Outcome {
         let demuxer = Demuxer()
         let openProfile = DemuxerOpenProfile.subtitleSideDemuxer(
-            callerProbesize: callerProbesize, callerMaxAnalyzeDuration: callerMaxAnalyzeDuration).withReaderLabel("prefetch")
+            callerProbesize: callerProbesize, callerMaxAnalyzeDuration: callerMaxAnalyzeDuration).asSideReader(label: "prefetch")
             .withRequestHeaders(headerStore)
+            // The prefetcher and its landing reader read the pump's bytes instead of fetching them again.
+            .withSourceByteStore(sourceByteStore)
             // AE#1180: the pacing stream is video, whose samples are encrypted too.
             .withDecryption(decryption)
         let registered = await MainActor.run { [weak self] () -> Bool in
@@ -1176,11 +1185,17 @@ extension AetherEngine {
         let pacing = demuxer.prefetchPacingStreamIndex()
         demuxer.discardAllStreamsExcept(streams, pacing: pacing)
 
-        // Prewarm MKV cue index (lives at EOF), then bounded positioning with the verified
-        // byte-estimate fallback, both budgeted (#112 round 10). Skip prewarm for disc (#76).
-        let duration = demuxer.duration
-        if duration > 0, !demuxer.isDiscSource {
-            demuxer.seekBounded(to: duration * 0.5, timeout: Self.sideReaderSeekBudgetSeconds)
+        // Prewarm the index a seek loads (Matroska Cues at EOF, ASF), then bounded positioning with the
+        // verified byte-estimate fallback, both budgeted (#112 round 10). `reposition` reads the index
+        // before it seeks (AE#1142), so the Cues have to be in first. Only where a seek loads one, and
+        // near the start (AE#1239): MP4 and AVI have theirs from the open, MPEG-TS and disc titles (#76)
+        // have none, and a seek to the middle cost a read there or a scan up to the budget.
+        if demuxer.duration > 0,
+           HLSVideoEngine.cuePrewarmCanLoadIndex(containerFormatName: demuxer.containerFormatName,
+                                                 isDiscSource: demuxer.isDiscSource) {
+            demuxer.withBoundedSourceStoreWaits {
+                demuxer.seekBounded(to: demuxer.indexPrewarmTargetSeconds, timeout: Self.sideReaderSeekBudgetSeconds)
+            }
         }
         // #234: anchor the positioning on the subtitle axis explicitly. A -1 seek lets libavformat
         // pick the reference stream by score, and `discard != AVDISCARD_ALL` is worth +200 there:
@@ -1541,7 +1556,8 @@ extension AetherEngine {
         // emits the original open-ended window; the retained (trimmed) cue stays authoritative. Deduped cues
         // consume no id.
         if let text = cue.text {
-            for i in lower..<upper where cues[i].text == text { return false }
+            // Two `\pos` anchors are two lines: stereo 3D ASS draws each line once per eye.
+            for i in lower..<upper where cues[i].text == text && cues[i].placement == cue.placement { return false }
         }
 
         let stamped = cue.with(id: nextID)
@@ -2303,8 +2319,10 @@ extension AetherEngine {
         let probesize = loadedOptions.probesize
         let maxAnalyzeDuration = loadedOptions.maxAnalyzeDuration
         let titleID = activeDiscTitleID
-        let link = SideReaderLinkArbiter(gate: sideReaderLinkGate)
+        var link = SideReaderLinkArbiter(gate: sideReaderLinkGate)
+        if sourceByteStore != nil { link.valveVideoLeadFloor = SideReaderLinkPolicy.valveVideoLeadFloorSeconds }
         let isCustom = isCustomSource
+        let sourceByteStore = self.sourceByteStore
         nativeSubtitleReadersTask = BlockingWork.detached(priority: .utility) { [weak self] in
             // SUB-201: a read error used to look like EOF. Restart on one, bounded, with the same
             // budget the #151 prefetcher uses (#231); only a real EOF finishes the stores.
@@ -2320,7 +2338,8 @@ extension AetherEngine {
                     url: url, reader: attemptReader, formatHint: formatHint, headers: headers,
                     headerStore: headerStore, decryption: decryption, pairs: pairs, startAt: resumeAt, videoWidth: w, videoHeight: h,
                     callerProbesize: probesize, callerMaxAnalyzeDuration: maxAnalyzeDuration,
-                    selectTitleID: titleID, readToEOF: readToEOF, link: link
+                    selectTitleID: titleID, readToEOF: readToEOF, link: link,
+                    sourceByteStore: sourceByteStore
                 )
                 switch Self.nativeReaderDisposition(
                     outcome, readToEOF: readToEOF, budget: &budget, cancelled: Task.isCancelled) {
@@ -2444,12 +2463,16 @@ extension AetherEngine {
         startAt: Double, videoWidth: Int32, videoHeight: Int32,
         callerProbesize: Int64? = nil, callerMaxAnalyzeDuration: Int64? = nil,
         selectTitleID: Int? = nil, readToEOF: Bool = false,
-        link: SideReaderLinkArbiter? = nil
+        link: SideReaderLinkArbiter? = nil,
+        sourceByteStore: SourceByteStore? = nil
     ) async -> NativeSubtitleReaderOutcome {
         let demuxer = Demuxer()
         let openProfile = DemuxerOpenProfile.subtitleSideDemuxer(
-            callerProbesize: callerProbesize, callerMaxAnalyzeDuration: callerMaxAnalyzeDuration).withReaderLabel("nativesubs")
+            callerProbesize: callerProbesize, callerMaxAnalyzeDuration: callerMaxAnalyzeDuration).asSideReader(label: "nativesubs")
             .withRequestHeaders(headerStore)
+            // Shared source bytes: the native readers read the pump's bytes, as the
+            // forward prefetcher does. A custom reader has no store.
+            .withSourceByteStore(reader == nil ? sourceByteStore : nil)
             .withDecryption(decryption)
         let registered = await MainActor.run { [weak self] () -> Bool in
             guard !Task.isCancelled, let self else { return false }
@@ -2488,7 +2511,9 @@ extension AetherEngine {
         // timestamp seek is the same minutes-long wedge the embedded path had.
         let duration = demuxer.duration
         if duration > 0, !demuxer.isDiscSource {
-            demuxer.seekBounded(to: duration * 0.5, timeout: Self.sideReaderSeekBudgetSeconds)
+            demuxer.withBoundedSourceStoreWaits {
+                demuxer.seekBounded(to: duration * 0.5, timeout: Self.sideReaderSeekBudgetSeconds)
+            }
         }
         let freshPlayhead = await MainActor.run { [weak self] in self?.sourceTime }
         // Sodalite#32: a whole-program read must start at `startAt` (0) regardless of the playhead; the usual
@@ -2592,6 +2617,8 @@ extension AetherEngine {
                 guard let waited = await SideReaderLoop.yieldLink(
                     link, valveGrantedUntil: &valveGrantedUntil,
                     inAnchorGrace: { DispatchTime.now() < anchorGraceUntil },
+                    nextReadShared: { demuxer.nextSourceReadIsShared },
+                    parkConnection: { demuxer.parkSourceForLinkYield() },
                     playhead: { await MainActor.run { [weak self] in self?.sourceTime } })
                 else { break readLoop }
                 if let fresh = waited.playhead { playheadSnapshot = fresh }
@@ -3099,23 +3126,71 @@ extension AetherEngine {
     /// get a numbered suffix; the forced disposition is carried for FORCED=YES.
     /// AE#1050: a track with its own title is named after it, so an SDH and a CC track in one
     /// language read "English (SDH)" and "English (CC)" instead of "English" and "English 2".
+    ///
+    /// AE#1252: repeats are counted by the name AVKit SHOWS, which for an SDH track is the base name
+    /// plus the "SDH" AVKit appends from CHARACTERISTICS. A plain and an SDH English track are then
+    /// "English" and "English SDH" in the menu, not "English" and "English 2 SDH". Their NAMEs still
+    /// have to differ: measured on macOS 27, two renditions with the same NAME collapse into one
+    /// option even when only one of them carries the SDH characteristics. So a NAME that is already
+    /// taken gets a zero-width space, which keeps all three options of an English forced, plain and
+    /// SDH set apart and is not drawn. `displayName` is the visible label for hosts.
     nonisolated static func nativeSubtitleRenditionInfos(
         for entries: [NativeSubtitleTrackEntry]
     ) -> [NativeSubtitleRenditionInfo] {
         var counts: [String: Int] = [:]
+        var takenNames: Set<String> = []
         return entries.enumerated().map { i, entry in
             let base = nativeSubtitleRenditionBaseName(language: entry.language, title: entry.title,
                                                        isHearingImpaired: entry.isHearingImpaired)
                 ?? "Subtitle \(i + 1)"
-            let n = (counts[base] ?? 0) + 1
-            counts[base] = n
+            let shown = entry.isHearingImpaired ? "\(base) SDH" : base
+            let n = (counts[shown] ?? 0) + 1
+            counts[shown] = n
+            var name = n == 1 ? base : "\(base) \(n)"
+            while takenNames.contains(name) { name += NativeSubtitleRenditionInfo.invisibleSeparator }
+            takenNames.insert(name)
             return NativeSubtitleRenditionInfo(
                 language: entry.language,
-                name: n == 1 ? base : "\(base) \(n)",
+                name: name,
                 isForced: entry.isForced,
-                isHearingImpaired: entry.isHearingImpaired
+                isHearingImpaired: entry.isHearingImpaired,
+                masterLanguage: nativeSubtitleRenditionLanguageTag(language: entry.language, title: entry.title)
             )
         }
+    }
+
+    /// AE#1252: the LANGUAGE a rendition declares. AVKit names an option in another language than
+    /// the device's after LANGUAGE, not NAME, so a "Chinese (Simplified)" and a "Chinese
+    /// (Traditional)" track tagged `chi` both read "Chinese". When the file's tag names no script or
+    /// region and the title does, the tag gets it, and AVKit then says "Chinese, Simplified" or
+    /// "Portuguese (Brazil)" by itself. Measured on macOS 27 for every tag below.
+    ///
+    /// The primary language never changes (Cantonese is `zh-yue`, which AVFoundation reads as
+    /// Cantonese, not `yue`): the menu pick maps back to the track through `languageMatches` against
+    /// the file's tag, which ignores script and region but not the language. nil keeps the file's tag.
+    nonisolated static func nativeSubtitleRenditionLanguageTag(language: String?, title: String?) -> String? {
+        guard let language, let title, !title.isEmpty,
+              !language.contains("-"), !language.contains("_"),
+              let tag = LanguageTag(language) else { return nil }
+        func names(_ pattern: String) -> Bool {
+            title.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        switch tag.canonical {
+        case "zho":
+            if names(#"cantonese|粵語|粤语|廣東話|广东话"#) { return "zh-yue" }
+            if names(#"simplified|简体|簡體|简中"#) { return "zh-Hans" }
+            if names(#"traditional|繁體|繁体|繁中"#) { return "zh-Hant" }
+        case "spa":
+            if names(#"latin[ -]?americ|latino|latam|\b419\b"#) { return "es-419" }
+            if names(#"castilian|castellano|european|\bspain\b|españa|espana"#) { return "es-ES" }
+        case "por":
+            if names(#"brazil|brasil"#) { return "pt-BR" }
+            if names(#"european|portugal"#) { return "pt-PT" }
+        case "fra":
+            if names(#"canad|québ|queb"#) { return "fr-CA" }
+        default: break
+        }
+        return nil
     }
 
     /// The language name, the track title, or both. A title that already names the language
@@ -3541,8 +3616,9 @@ extension AetherEngine {
     /// it and it survives leaving the view hierarchy.
     ///
     /// Matched by NAME: `name` is the one the served master declares (`RemoteHLSMasterRewrite`
-    /// disambiguates it against the origin's names and every other sidecar, and escapes it), and
-    /// `AVMediaSelectionOption.displayName` is the rendition's NAME attribute.
+    /// disambiguates it against the origin's names and every other sidecar, and escapes it). The option
+    /// is found through `injectionKey`, the verbatim `m3u8/NAME`, because `displayName` is a localized
+    /// language name and not the NAME attribute.
     /// A miss leaves the previous selection alone and says so rather than silently reporting success.
     ///
     /// AE#984 R2: the pick is published at once, but AVPlayer is handed the rendition only once its
@@ -3564,7 +3640,7 @@ extension AetherEngine {
         isLoadingSubtitles = false
         injectedRenditionSelectGeneration &+= 1
         let generation = injectedRenditionSelectGeneration
-        let provider = remoteHLSSubtitleProxy?.provider
+        let provider = remoteHLSStandIn?.renditionProvider
         let ordinal = provider?.ordinal(forExternalID: id)
         if let provider, let ordinal { provider.prioritizeFill(ordinal: ordinal) }
         Task { @MainActor in
@@ -3591,7 +3667,7 @@ extension AetherEngine {
                 generation == self.injectedRenditionSelectGeneration
                     && self.activeSubtitleTrackIndex == id
                     && self.currentAVPlayer?.currentItem === item
-                    && self.remoteHLSSubtitleProxy?.provider === provider
+                    && self.remoteHLSStandIn?.renditionProvider === provider
             }
             guard isCurrent() else { return }
             var waited = false

@@ -180,11 +180,13 @@ public actor FrameExtractor: StillSource {
     /// AE#792: an extractor over the session's own source, whose requests follow
     /// `updateRequestHeaders(_:)` like the session's other readers.
     init(url: URL, requestHeaderStore: RequestHeaderStore, selectTitleID: Int?,
-         decryption: ClearKeyDecryption?, yieldWhile: (@Sendable () -> Bool)?) {
+         decryption: ClearKeyDecryption?, sourceByteStore: SourceByteStore? = nil,
+         yieldWhile: (@Sendable () -> Bool)?) {
         self.init(context: FrameDecodeContext(url: url, httpHeaders: requestHeaderStore.current,
                                               selectTitleID: selectTitleID,
                                               requestHeaderStore: requestHeaderStore,
-                                              decryption: decryption),
+                                              decryption: decryption,
+                                              sourceByteStore: sourceByteStore),
                   yieldWhile: yieldWhile)
     }
 
@@ -209,9 +211,9 @@ public actor FrameExtractor: StillSource {
     }
 
     init(residentReader: IOReader, formatHint: String, identity: String,
-         residentBudget: Duration = .milliseconds(750)) {
+         residentBudget: Duration = .milliseconds(750), toneMapper: HDRToneMapper? = nil) {
         self.init(context: FrameDecodeContext(reader: residentReader, formatHint: formatHint,
-                                              residentBudget: residentBudget),
+                                              residentBudget: residentBudget, toneMapper: toneMapper),
                   yieldWhile: nil, residentIdentity: identity, idleInterval: Self.residentIdleInterval)
     }
 
