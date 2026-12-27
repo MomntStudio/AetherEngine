@@ -32,6 +32,57 @@ final class DocumentedConstantsTests: XCTestCase {
         XCTAssertEqual(BitstreamOutput.clockClipRetry.play, 1)
         XCTAssertEqual(BitstreamOutput.clockClipRetry.settle, 2)
         assertDocumented("(0.3 s and a 0.1 s pause, then 1 s and 2 s if that did not help)", docs)
+        XCTAssertEqual(AetherEngine.mediaServicesReturnCap, .seconds(10))
+        assertDocumented("The rebuild that decodes the title waits for that, up to 10 s", docs)
+    }
+
+    /// docs/architecture-native.md › how long audio ahead of the picture waits for its keyframe (AE#1319).
+    func testHeldAudioLimitMatchesDocumentation() throws {
+        XCTAssertEqual(HLSSegmentProducer.heldAudioMaxLeadSeconds, 4)
+        assertDocumented("the audio is more than 4 s ahead (`heldAudioMaxLeadSeconds`)", try documentation())
+    }
+
+    /// docs/architecture.md › Playback status: how long a mid-play failure is confirmed (AE#1426).
+    func testFailureConfirmationTimesMatchDocumentation() throws {
+        let docs = try documentation()
+        XCTAssertEqual(NativeAVPlayerHost.deferredFailureConfirmSeconds, 5)
+        XCTAssertEqual(AetherEngine.itemDeathConfirmSeconds, 3)
+        assertDocumented("5 s before a remote HLS failure is surfaced, 3 s before a loopback item is reloaded", docs)
+    }
+
+    /// docs/architecture-native.md › Segment plan: the limits of a seek without Cues (AE#1320).
+    func testMatroskaClusterSeekLimitsMatchDocumentation() throws {
+        let docs = try documentation()
+        XCTAssertEqual(Demuxer.matroskaClusterWindowSeconds, 8)
+        XCTAssertEqual(Demuxer.matroskaIndexReachSeconds, 10)
+        XCTAssertEqual(Demuxer.matroskaClusterSearchTimeout, 15)
+        XCTAssertEqual(Demuxer.matroskaKeyframeLeadSeconds, [4, 20, 60])
+        XCTAssertEqual(Demuxer().matroskaKeyframeReadSeconds, 3)
+        assertDocumented("until it stands at most 8 s before the target", docs)
+        assertDocumented("If finding it takes more than 3 s, the seek lands about 20 s back", docs)
+        assertDocumented("whose GOP is longer than the 60 s it looks back", docs)
+        assertDocumented("The search stops after 15 s", docs)
+        assertDocumented("An index that reaches to within 10 s of the target", docs)
+    }
+
+    /// docs/formats.md › In-band CEA-708 closed captions: the track ids, the fallback and the quiet time.
+    func testCEA708CaptionNumbersMatchDocumentation() throws {
+        let docs = try documentation()
+        XCTAssertEqual(AetherEngine.a53ClosedCaptionTrackID, 99_608)
+        XCTAssertEqual(AetherEngine.cea708ClosedCaptionTrackIDBase, 99_700)
+        XCTAssertEqual(ClosedCaptionTap.cea708FallbackSeconds, 5)
+        XCTAssertEqual(CEA708Decoder.quietFlushSeconds, 0.5)
+        XCTAssertEqual(CEA708Decoder.maximumColumns, 42)
+        XCTAssertEqual(CEA708Decoder.p16UnicodeEvidence, 2)
+        XCTAssertEqual(CEA708Decoder.p16HistoryLength, 16)
+        XCTAssertEqual(EmbeddedClosedCaptionPreference.engineDefault, .prefer708)
+        assertDocumented("`cea708ClosedCaptionTrackIDBase` (99700) plus its service number (1 to 63)", docs)
+        assertDocumented("only when 708 service 1 has written or shown no text for 5 s", docs)
+        assertDocumented("nothing followed for 0.5 s", docs)
+        assertDocumented("A row holds up to 42 characters whatever the window declares", docs)
+        assertDocumented("When 2 of the service's last 16 codes are such codes", docs)
+        assertDocumented("| `.prefer708` (default) |", docs)
+        assertDocumented("| `embeddedClosedCaptionPreference` | `.prefer708` |", docs)
     }
 
     /// docs/api.md › `lineArt`: the size table is each rung's multiply-adds against the small upscale alone
@@ -89,6 +140,19 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("once 256 KB have arrived", docs)
         XCTAssertEqual(MarchRateTracker.bootstrapRestartCostEstimateSeconds, 1.5)
         assertDocumented("with a 1.5 s minimum", docs)
+    }
+
+    /// docs/api.md states what a warm with a start position reads.
+    func testStartPositionWarmSizesMatchDocumentation() throws {
+        XCTAssertEqual(SourcePrewarmFetcher.defaultByteBudget, 8 * 1024 * 1024)
+        XCTAssertEqual(SourcePrewarmStartPoint.maxLeadBytes, 4 * 1024 * 1024)
+        XCTAssertEqual(SourcePrewarmPlan.maxTrailingSpanBytes, 1024 * 1024)
+        XCTAssertEqual(InFlightWarmedStart.minimumBytes, 256 * 1024)
+        let api = try sourceFile("docs/api.md")
+        assertDocumented("a warm with the default budget reads about 16 MB", api)
+        assertDocumented("can add up to 4 MB for the audio in front of the picture", api)
+        assertDocumented("a Matroska with Cues within the last 1 MB", api)
+        assertDocumented("takes what is there (from 256 KB up)", api)
     }
 
     func testFragmentHeaderFetchBoundsMatchDocumentation() throws {
@@ -343,6 +407,8 @@ final class DocumentedConstantsTests: XCTestCase {
         XCTAssertEqual(SoftwareLiveJoinPolicy.maximumSettleSeconds, 1.5)
         XCTAssertEqual(SoftwareLiveJoinPolicy.calmWindowSeconds, 0.25)
         assertDocumented("`SoftwareLiveJoinPolicy.leadSeconds` (4 s) behind the newest media", try documentation())
+        assertDocumented("for at least 0.3 s, then until a quarter-second window grows no faster than playback, at most 1.5 s",
+                         try documentation())
     }
 
     /// docs/api.md and docs/architecture-native.md quote the connect-backlog hold of a `.fastZap` live join.
@@ -353,12 +419,19 @@ final class DocumentedConstantsTests: XCTestCase {
         XCTAssertEqual(LiveEdgePolicy.connectBacklogCalmWindowSeconds, SoftwareLiveJoinPolicy.calmWindowSeconds,
                        "the docs say the software host judges its burst calm over the same span")
         XCTAssertEqual(LiveEdgePolicy.connectBacklogPaceWindowSeconds, 1.0)
+        XCTAssertEqual(LiveEdgePolicy.leastServedMillisecondsPerSecond, 999)
+        XCTAssertEqual(HLSVideoEngine.fastZapLiveCutTargetSeconds, 0.5,
+                       "an entry prints at most 0.5 ms short, so a second of ordinary cuts prints at least 999 ms")
         XCTAssertEqual(VideoSegmentProvider.graceReadHeadPollSeconds, 0.05)
         let docs = try documentation()
         assertDocumented("read faster than 1.5 x real time, for at most 1.5 s", docs)
         assertDocumented("the newest reading at least 0.25 s old", docs)
         assertDocumented("averaged over the read head's last 1 s", docs)
         assertDocumented("plus the 0.25 s it takes to see the read rate calm", docs)
+        assertDocumented("once the source has been read for a full second", docs)
+        assertDocumented("only once the read head has been reading for a full second", docs)
+        assertDocumented("at least 999 ms for a second of media from ordinary cuts", docs)
+        assertDocumented("a wrong guess can cost up to the 1.5 s bound", docs)
         assertDocumented("looks again every 50 ms", docs)
         assertDocumented("or 1.5 s after the first moment it could have served", docs)
     }
@@ -406,6 +479,12 @@ final class DocumentedConstantsTests: XCTestCase {
         let docs = try documentation()
         assertDocumented("two clocks more than 60 s apart", docs)
         assertDocumented("stops holding the other back after 10 s of its media", docs)
+    }
+
+    /// docs/api.md › Stereo layout: the prefix sampled from a key packet.
+    func testFramePackingSampleLimitMatchesDocumentation() throws {
+        XCTAssertEqual(FramePackingSEI.sampleByteLimit, 32 * 1024)
+        assertDocumented("at most 32 KiB of the first key packet", try documentation())
     }
 
     /// docs/architecture-software.md quotes how many key frames the HDR10 static metadata scan reads (AE#957).
@@ -464,13 +543,19 @@ final class DocumentedConstantsTests: XCTestCase {
         XCTAssertEqual(TelecineCadenceProbe.packetBudget, 3000)
         XCTAssertEqual(TelecineCadenceProbe.wallClockBudget, 2.0)
         assertDocumented("The sample stops at 300 frames, 3000 packets or 2 s", docs)
+        XCTAssertEqual(TelecineCadenceAnalyzer.steadyCadenceShare, 0.90)
+        XCTAssertEqual(TelecineCadenceAnalyzer.steadyCadenceHits, 9)
+        assertDocumented("in at least 90% of the cycle pairs (nine at least) is film whatever `idet` says", docs)
+        XCTAssertEqual(TelecineCadenceAnalyzer.videoMinimumMovingCycles, 5)
+        assertDocumented("fewer than 5 cycles with motion decide nothing", docs)
         func gate(height: Int32) -> TelecineCadenceProbe.Gate {
             TelecineCadenceProbe.gate(mode: .auto, isLive: false, isSeekable: true, codecID: AV_CODEC_ID_MPEG2VIDEO,
-                                      fieldOrder: AV_FIELD_TT, frameRate: 30000.0 / 1001.0, codedHeight: height)
+                                      fieldOrder: AV_FIELD_TT, frameRate: 30000.0 / 1001.0, codedHeight: height,
+                                      interlacedH264TakesSoftware: true, gpuRunsCadence: false)
         }
         XCTAssertEqual(gate(height: 576), .sample)
         XCTAssertNotEqual(gate(height: 577), .sample)
-        assertDocumented("of 576 lines or fewer", docs)
+        assertDocumented("Above 576 lines only when the GPU runs the cadence filters", docs)
     }
 
     func testRebufferProgressNumbersMatchDocumentation() throws {
@@ -482,6 +567,14 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("`fraction` changes in steps of at least 0.1 s of buffer", docs)
         assertDocumented("a target closer than 1 s to it is lowered to 1 s under it", docs)
         assertDocumented("Readings are throttled to 0.1 s of change.", docs)
+    }
+
+    /// docs/architecture-software.md quotes the lead at which a running clock ends a live hold (AE#1121).
+    func testLiveHoldUnderrunPointMatchesDocumentation() throws {
+        XCTAssertEqual(AudioLookaheadPolicy.underrunPauseLeadSeconds, 0.15)
+        let docs = try documentation()
+        assertDocumented("the audio lead falls under `underrunPauseLeadSeconds` (0.15 s)", docs)
+        assertDocumented("ends as soon as the lead is back at the underrun point (0.15 s)", docs)
     }
 
     private func documentation() throws -> String {
@@ -1014,6 +1107,25 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("the 24 MiB behind and 32 MiB ahead of the playback reader", docs)
     }
 
+    /// docs/api.md › Measuring the area during the load quotes the survey's plan and thresholds (AE#1260).
+    func testPictureAreaSurveyNumbersMatchDocumentation() throws {
+        XCTAssertEqual(PictureAreaSurvey.maximumSamples, 31)
+        XCTAssertEqual(PictureAreaSurvey.span, 0.05...0.95)
+        XCTAssertEqual(PictureAreaSurvey.edgeShares.sorted(), [0.02, 0.035, 0.965, 0.98])
+        XCTAssertEqual(PictureAreaSurvey.samplesBeforeEdges, 15)
+        XCTAssertEqual(PictureAreaSurvey.minimumEdgeSeconds, 120)
+        XCTAssertEqual(PictureAreaSurvey.minimumSamples, 12)
+        XCTAssertEqual(PictureAreaSurvey.minimumDefiningFrames, 6)
+        XCTAssertEqual(PictureAreaSurvey.maximumEvidenceGap, 0.15)
+        let docs = try documentation()
+        assertDocumented("Up to 31 keyframes from 5 % to 95 % of the runtime", docs)
+        assertDocumented("Four more keyframes, at 2 %, 3.5 %, 96.5 % and 98 %", docs)
+        assertDocumented("They are taken after the first 15", docs)
+        assertDocumented("a sample less than 120 s from either end is left out", docs)
+        assertDocumented("At least 12 samples between 5 % and 95 % answered, at least 6 of them", docs)
+        assertDocumented("no stretch longer than 15 % of the runtime without evidence", docs)
+    }
+
     // MARK: - Projection (docs/api.md, Projection)
 
     func testFrontHalfBoundToleranceMatchesDocumentation() throws {
@@ -1029,5 +1141,38 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("lets playback advance for half a second while the producer processes a burst",
                          try documentation())
         assertDocumented("or after up to four when the backlog is already in the segment cache", try documentation())
+    }
+
+    // MARK: - Live timeline fold (docs/architecture-software.md)
+
+    func testLiveTimelineFoldNumbersMatchDocumentation() throws {
+        XCTAssertEqual(LiveTimelineFold.thresholdSeconds, 10)
+        XCTAssertEqual(LiveTimelineFold.shortForwardSeconds, 2)
+        XCTAssertEqual(LiveTimelineFold.lossEvidenceSeconds, 1)
+        XCTAssertEqual(LiveTimelineFold.denseIntervalSeconds, 1)
+        let docs = try documentation()
+        assertDocumented("On a live source a forward jump of 2 s or more folds too", docs)
+        assertDocumented("plays on for 1 s past the point the jump left from", docs)
+        assertDocumented("A short jump that returns within 10 s", docs)
+        assertDocumented("A stream whose packets lie 1 s or more apart", docs)
+    }
+
+    // MARK: - Live audio switch without a ring (docs/api.md)
+
+    func testLiveSoundBacklogNumbersMatchDocumentation() throws {
+        XCTAssertEqual(LiveSoundBacklog.windowSeconds, 16)
+        XCTAssertEqual(LiveSoundBacklog.switchLeadSeconds, 0.25)
+        XCTAssertEqual(AetherEngine.liveAudioSwitchClockWaitSeconds, 10)
+        let docs = try documentation()
+        assertDocumented("It keeps the last 16 s of each track in memory", docs)
+        assertDocumented("feeds the new track's kept packets from 0.25 s past the clock", docs)
+        assertDocumented("waits up to 10 s for it, on either software live route", docs)
+    }
+
+    // MARK: - Seek before a late audio track (docs/api.md)
+
+    func testLateAudioStartGapMatchesDocumentation() throws {
+        XCTAssertEqual(HLSSegmentProducer.LateAudioStart.minimumGapSeconds, 0.75)
+        assertDocumented("first frame lies more than 0.75 s after the picture it was produced with", try documentation())
     }
 }
