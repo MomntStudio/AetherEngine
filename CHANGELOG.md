@@ -18,6 +18,11 @@ Momnt's changes on top of upstream 7.87.0. They stay in this section, so a merge
 
 ### Fixed
 
+- **AirPlay reaches a TV that joined the phone's own hotspot.** The address handed to the receiver was looked for on
+  Wi-Fi and Ethernet alone. A phone sharing its connection has it on a bridge, so the receiver was sent to 127.0.0.1 and
+  showed nothing. The self-assigned address of a phone on a cable no longer counts as a network either, unless there is
+  no other. Not tried on a receiver yet.
+
 - **A sequential origin faster than real time opens at 0.** AVPlayer opens the growing playlist three
   target durations from its end, and the first one listed every segment the origin had delivered by then,
   so a 70 s clip on a fast origin opened at 28 s. The seek to 0 meant to undo that is refused while the
