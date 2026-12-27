@@ -53,11 +53,15 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     /// smeared picture names its own cause instead of looking like a renderer bug.
     private var loggedSARReject = false
 
-    /// AV1 Dolby Vision Profile 10.1 (`AV1DolbyVisionRPU.carriesProfile10_1`): every frame gets the RPU
+    /// AV1 Dolby Vision (`AV1DolbyVisionRPU.Kind`): every frame gets the RPU
     /// of its temporal unit attached, the way `HardwareVideoDecoder` does it where AV1 decodes in
     /// hardware. The frames already come from a pool of our own, which is what the system's Dolby Vision
     /// display management needs to apply an attached RPU (see `HardwareVideoDecoder.handleDecodedFrame`).
-    private var attachesAV1DolbyVisionRPU = false
+    private var av1DolbyVision: AV1DolbyVisionRPU.Kind?
+    /// `dolbyVisionHandling` resolved to the base layer: 10.1 and 10.4 keep their RPU to themselves. Set before
+    /// `open`.
+    var presentsAV1BaseLayer = false
+    private var attachesAV1DolbyVisionRPU: Bool { av1DolbyVision != nil }
     private let rpuTable = AV1DolbyVisionRPUTable(logPrefix: "[SWDecoder]")
     /// The stream has a Dolby Vision record, whatever its tags say. Set in `open`, before the first frame.
     private var isDolbyVision = false
@@ -192,10 +196,14 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     /// applied to the filter there (mutating it mid-stream would need a graph rebuild).
     var deinterlaceConfig = DeinterlaceConfig()
 
-    /// True when a GPU stage takes every frame this decoder emits (the upscaler's pipeline). A VideoToolbox
-    /// frame whose format already matches the decoder's own pool then goes out uncopied, marked for
-    /// `PoolFrameCopier`, which copies only the frames the stage passes through. Set before `open`.
+    /// True when a pipeline takes every frame this decoder emits: the upscaler's, or the asynchronous copy's
+    /// (`AsyncPoolCopy`). A VideoToolbox frame whose format already matches the decoder's own pool then goes
+    /// out uncopied, marked for `PoolFrameCopier`: under the upscaler only the frames the stage passes
+    /// through are copied, without one every frame is. Set before `open`, later only from the frame handler.
     var handsPoolFramesToStage = false
+    /// Logged at the first frame handed over uncopied, so a log says which pipeline took it.
+    var poolHandOverLog = SoftwareVideoDecoder.stageHandOverLog
+    static let stageHandOverLog = "[SWDecoder] VideoToolbox frames go to the stage without the pool copy"
     private var loggedPoolHandOver = false
 
     /// #544: decode on the calling thread with no frame-level threading. Set before `open`; the
@@ -206,6 +214,11 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     /// `open`; libavcodec still parses the stream, so captions, timestamps and the deinterlacer stay as
     /// they are, and a stream VideoToolbox refuses is decoded in software. See `LoadOptions.softwarePathHardwareDecode`.
     var prefersVideoToolbox = false
+
+    /// The x264 build the stream's first picture names, for an H.264 decoder that may never see that
+    /// picture. Set by the host BEFORE `open`; nil leaves libavcodec to read it from the stream.
+    /// See `X264BuildTag`.
+    var assumedX264Build: Int?
 
     /// Whether this decoder's frames come from VideoToolbox: the hwaccel opened, and VideoToolbox has
     /// neither refused the stream's format nor failed its way back to software. True from the open on,
@@ -291,9 +304,18 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     /// 23, and a Live source whose reads stalled kept 17 frames it had already received off the
     /// screen. Capped it holds at most 15, as a 16-core Mac already did; that remaining delay is
     /// frame threading's own. Apple TV, iPhone and iPad have far fewer cores.
-    nonisolated static func playbackThreadCount(activeProcessorCount: Int) -> Int {
-        max(1, min(16, activeProcessorCount))
+    ///
+    /// AE#1418: a known low frame rate caps it further, so the held frames stay within two seconds. At
+    /// 1 fps 16 threads hold 15 s of picture, more than the read-ahead of the audio pacing (4 s), and
+    /// the picture stayed that far behind the sound. 0 stands for an unknown rate.
+    nonisolated static func playbackThreadCount(activeProcessorCount: Int, frameRate: Double) -> Int {
+        let threads = max(1, min(16, activeProcessorCount))
+        guard frameRate.isFinite, frameRate > 0, frameRate < 8 else { return threads }
+        return max(1, min(threads, Int(frameRate * 2)))
     }
+
+    /// The stream's average frame rate, 0 when the container names none.
+    private var streamFrameRate: Double = 0
 
     /// The pixel buffer format this decoder hands the display layer, read off the decoded frame (audit
     /// DEC-107). The container's declaration alone missed two cases: `color_range` was never read, so a
@@ -383,6 +405,8 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         }
 
         timeBase = stream.pointee.time_base
+        let rate = stream.pointee.avg_frame_rate
+        streamFrameRate = rate.num > 0 && rate.den > 0 ? Double(rate.num) / Double(rate.den) : 0
 
         // Container SAR fallback; see streamSAR. Frames usually carry their own (MPEG-2 seq header, from frame 1).
         //
@@ -465,14 +489,14 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             ? HDR10StaticMetadataSEI.fromCodedSideData(codecpar) : .none
         let bitsPerSample = codecpar.pointee.bits_per_raw_sample
         let isHDRTransfer = ColorAttachments.isHDRTransfer(codecpar.pointee.color_trc)
-        use10Bit = bitsPerSample > 8 || isHDRTransfer
-        attachesAV1DolbyVisionRPU = AV1DolbyVisionRPU.carriesProfile10_1(stream: stream)
+        av1DolbyVision = AV1DolbyVisionRPU.kind(stream: stream, baseLayerOnly: presentsAV1BaseLayer)
+        use10Bit = bitsPerSample > 8 || isHDRTransfer || av1DolbyVision == .ipt
         isDolbyVision = AetherEngine.dvConfig(stream: stream) != nil
 
         // Release-visible log (no #if DEBUG): needed for TestFlight users and DrHurt #4 black-screen reports.
         EngineLog.emit("[SWDecoder] Opened: \(codecpar.pointee.width)x\(codecpar.pointee.height), codec=\(String(cString: codec.pointee.name)), threads=\(ctx.pointee.thread_count), \(use10Bit ? "10-bit" : "8-bit")"
                        + (videoToolboxParameters != nil ? ", VideoToolbox hwaccel" : "")
-                       + (attachesAV1DolbyVisionRPU ? ", Dolby Vision 10.1 (RPU attached per frame)" : "")
+                       + (av1DolbyVision.map { ", Dolby Vision \($0.label) (RPU attached per frame)" } ?? "")
                        + (gpuConverter != nil ? ", P010 and film grain on the GPU" : "")
                        + (conversionPipeline != nil ? " (\(GPUFrameConverter.slotCount) frames in flight)" : ""),
                        category: .swPlayback)
@@ -484,7 +508,7 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             return try FFmpegDecoderContext.open(
                 codec: codec, codecpar: codecpar, maxPixels: FFmpegDecoderContext.maxVideoPixels,
                 // Belt-and-suspenders with the get_format rejection: some decoders ignore get_format.
-                options: hardware ? [:] : ["hwaccel": "none"]
+                options: decoderOptions(codecpar: codecpar, hardware: hardware)
             ) { ctx in
                 if hardware, let device = videoToolboxDevice {
                     ctx.pointee.hw_device_ctx = av_buffer_ref(device)
@@ -505,7 +529,8 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
                     ctx.pointee.thread_type = 0
                 } else {
                     ctx.pointee.thread_count = Int32(Self.playbackThreadCount(
-                        activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount))
+                        activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount,
+                        frameRate: streamFrameRate))
                     ctx.pointee.thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE
                 }
 
@@ -522,6 +547,13 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         } catch {
             throw VideoDecoderError.sessionCreationFailed(status: -2)
         }
+    }
+
+    private func decoderOptions(codecpar: UnsafePointer<AVCodecParameters>, hardware: Bool) -> [String: String] {
+        var options: [String: String] = hardware ? [:] : ["hwaccel": "none"]
+        options[X264BuildTag.decoderOptionName] = X264BuildTag.decoderOption(
+            codecID: codecpar.pointee.codec_id, build: assumedX264Build)
+        return options
     }
 
     private func releaseVideoToolbox() {
@@ -749,15 +781,14 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
 
             // #131: A53 captions surface as decoded-frame side data on the FFmpeg path (MPEG-2
             // picture user data and friends). Presentation order by construction of decoder output.
-            if let onA53 = onA53Captions,
-               let sd = av_frame_get_side_data(f, AV_FRAME_DATA_A53_CC),
-               let sdData = sd.pointee.data, sd.pointee.size >= 3,
-               f.pointee.pts != Int64.min, timeBase.den > 0 {
-                let extracted = CCDataParser.parseCCDataTriplets(bytes: sdData, count: Int(sd.pointee.size))
-                if !extracted.isEmpty {
-                    let pts = Double(f.pointee.pts) * Double(timeBase.num) / Double(timeBase.den)
-                    onA53(extracted, pts)
+            // Frames without any are reported too: they are the CEA-708 decoder's clock.
+            if let onA53 = onA53Captions, f.pointee.pts != Int64.min, timeBase.den > 0 {
+                var extracted: [CCDataParser.CCTriplet] = []
+                if let sd = av_frame_get_side_data(f, AV_FRAME_DATA_A53_CC),
+                   let sdData = sd.pointee.data, sd.pointee.size >= 3 {
+                    extracted = CCDataParser.parseCCDataTriplets(bytes: sdData, count: Int(sd.pointee.size))
                 }
+                onA53(extracted, Double(f.pointee.pts) * Double(timeBase.num) / Double(timeBase.den))
             }
 
             let isInterlaced = (f.pointee.flags & (1 << 3)) != 0  // AV_FRAME_FLAG_INTERLACED
@@ -921,7 +952,7 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
                 PoolFrameCopier.mark(src)
                 if !loggedPoolHandOver {
                     loggedPoolHandOver = true
-                    EngineLog.emit("[SWDecoder] VideoToolbox frames go to the stage without the pool copy", category: .swPlayback)
+                    EngineLog.emit(poolHandOverLog, category: .swPlayback)
                 }
             }
             let transferred = handsOver ? src : transferToOwnPool(src)
@@ -946,8 +977,8 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             guard let converted else { return }
             pixelBuffer = converted
         }
-        if attachesAV1DolbyVisionRPU {
-            AV1DolbyVisionRPUTable.attach(AV1DolbyVisionRPU.attachEnabled ? rpu : nil, to: pixelBuffer)
+        if let av1DolbyVision {
+            AV1DolbyVisionRPUTable.attach(AV1DolbyVisionRPU.attachEnabled ? rpu : nil, to: pixelBuffer, kind: av1DolbyVision)
         }
 
         reportDecodedFormat(pixelBuffer: pixelBuffer)
