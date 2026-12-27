@@ -2269,6 +2269,8 @@ Bitmap subtitles (PGS / DVB / DVD) join as OCR-fed renditions.
 
 While an iOS or macOS session plays to a wireless AirPlay receiver, the engine reloads its loopback over the device's LAN IP: the receiver fetches the stream for itself and cannot reach `127.0.0.1`. It keeps the master there, so the `SUBTITLES` renditions travel and `setNativeSubtitleSelected(track:)` has a legible group to select against. The `EXT-X-MEDIA` URIs are relative, so they resolve against the LAN base with no further work.
 
+**Which address.** Wi-Fi first, then wired Ethernet, then the bridge a device shares its connection on, so a receiver that joined the phone's own hotspot is reached too. Cellular, VPN and AirDrop interfaces are never used. A self-assigned address (169.254) counts only when there is no other, because a phone on a cable has one towards the computer. Without any of these the loopback URL stays, and the receiver shows nothing.
+
 On macOS:
 
 - The route is not read from an audio session, which the Mac does not have. AirPlay there belongs to one player: the host's route picker routes the player it is given ([`AVRoutePickerView.player`](https://developer.apple.com/documentation/avkit/avroutepickerview/player), macOS only).

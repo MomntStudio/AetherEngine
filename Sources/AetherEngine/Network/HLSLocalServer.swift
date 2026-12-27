@@ -477,11 +477,7 @@ final class HLSLocalServer: @unchecked Sendable {
     }
 
     /// The device's active LAN IPv4 address for the AirPlay LAN-host swap (#86), or nil (caller keeps
-    /// 127.0.0.1). DrHurt's caveat: en0 isn't always the active interface on multi-NIC / Ethernet devices.
-    /// We scan `en*` interfaces (WiFi + wired Ethernet/Thunderbolt; cellular pdp_ip*, VPN utun*, AirDrop awdl*
-    /// are excluded by the prefix) and prefer en0 (WiFi on Apple devices), falling back to the lowest-numbered
-    /// wired en* otherwise. Synchronous getifaddrs (NWPathMonitor is async and would stall the reload path);
-    /// the rare both-WiFi-and-Ethernet case picks WiFi, which is the usual AirPlay route.
+    /// 127.0.0.1). Synchronous getifaddrs (NWPathMonitor is async and would stall the reload path).
     static func localActiveIPAddress() -> String? {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
@@ -491,16 +487,33 @@ final class HLSLocalServer: @unchecked Sendable {
             let flags = Int32(ptr.pointee.ifa_flags)
             guard (flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK)) == (IFF_UP | IFF_RUNNING),
                   let sa = ptr.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
-            let name = String(cString: ptr.pointee.ifa_name)
-            guard name.hasPrefix("en") else { continue }
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count),
                            nil, 0, NI_NUMERICHOST) == 0 {
-                byInterface[name] = host.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+                byInterface[String(cString: ptr.pointee.ifa_name)]
+                    = host.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
             }
         }
-        if let wifi = byInterface["en0"] { return wifi }
-        return byInterface.keys.sorted().compactMap { byInterface[$0] }.first
+        return receiverFacingAddress(byInterface: byInterface)
+    }
+
+    /// Which of the device's addresses an AirPlay receiver can reach.
+    ///
+    /// `en0` first: Wi-Fi on Apple devices and the usual AirPlay route, also with Ethernet beside it. DrHurt's
+    /// caveat: it is not always the active one, so the lowest-numbered other `en*` follows (wired Ethernet).
+    /// Then `bridge*`: a device sharing its connection is the network, and the receivers that joined its
+    /// Personal Hotspot are on that bridge with no `en*` address anywhere. Last on purpose, because a Mac has
+    /// bridges of its own for virtual machines. Cellular (`pdp_ip*`), VPN (`utun*`) and AirDrop (`awdl*`)
+    /// never qualify.
+    ///
+    /// A self-assigned address (169.254) counts only when there is nothing better. A phone on a cable has one
+    /// on an `en*` towards the computer, and it hid the hotspot.
+    static func receiverFacingAddress(byInterface: [String: String]) -> String? {
+        let names = byInterface.keys.sorted()
+        let ethernet = names.filter { $0.hasPrefix("en") && $0 != "en0" }
+        let bridges = names.filter { $0.hasPrefix("bridge") }
+        let addresses = (["en0"] + ethernet + bridges).compactMap { byInterface[$0] }
+        return addresses.first { !$0.hasPrefix("169.254.") } ?? addresses.first
     }
 
     /// Number of segments currently published.
